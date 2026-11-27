@@ -1,6 +1,4 @@
-use gpui::{
-    CursorStyle, Div, MouseButton, ResizeEdge, Stateful, Tiling, Window, div, prelude::*, px, rgb,
-};
+use gpui_kit::{Div, Stateful, Window, div, prelude::*, px, rgb};
 
 pub const BACKGROUND: u32 = 0xf9f9f9;
 pub const SURFACE: u32 = 0xffffff;
@@ -81,82 +79,4 @@ impl WindowCommand {
             })
             .child(icon)
     }
-}
-
-pub fn resize_handles(tiling: Tiling) -> Div {
-    const EDGE: f32 = 4.0;
-    let side = || div().absolute();
-    let corner = || side().size(px(EDGE * 2.));
-    div()
-        .absolute()
-        .top_0()
-        .bottom_0()
-        .left_0()
-        .right_0()
-        .when(!tiling.top, |layer| {
-            layer.child(resize_handle(
-                side().top_0().left(px(EDGE)).right(px(EDGE)).h(px(EDGE)),
-                ResizeEdge::Top,
-                CursorStyle::ResizeUpDown,
-            ))
-        })
-        .when(!tiling.bottom, |layer| {
-            layer.child(resize_handle(
-                side().bottom_0().left(px(EDGE)).right(px(EDGE)).h(px(EDGE)),
-                ResizeEdge::Bottom,
-                CursorStyle::ResizeUpDown,
-            ))
-        })
-        .when(!tiling.left, |layer| {
-            layer.child(resize_handle(
-                side().left_0().top(px(EDGE)).bottom(px(EDGE)).w(px(EDGE)),
-                ResizeEdge::Left,
-                CursorStyle::ResizeLeftRight,
-            ))
-        })
-        .when(!tiling.right, |layer| {
-            layer.child(resize_handle(
-                side().right_0().top(px(EDGE)).bottom(px(EDGE)).w(px(EDGE)),
-                ResizeEdge::Right,
-                CursorStyle::ResizeLeftRight,
-            ))
-        })
-        .when(!tiling.top && !tiling.left, |layer| {
-            layer.child(resize_handle(
-                corner().top_0().left_0(),
-                ResizeEdge::TopLeft,
-                CursorStyle::ResizeUpLeftDownRight,
-            ))
-        })
-        .when(!tiling.top && !tiling.right, |layer| {
-            layer.child(resize_handle(
-                corner().top_0().right_0(),
-                ResizeEdge::TopRight,
-                CursorStyle::ResizeUpRightDownLeft,
-            ))
-        })
-        .when(!tiling.bottom && !tiling.left, |layer| {
-            layer.child(resize_handle(
-                corner().bottom_0().left_0(),
-                ResizeEdge::BottomLeft,
-                CursorStyle::ResizeUpRightDownLeft,
-            ))
-        })
-        .when(!tiling.bottom && !tiling.right, |layer| {
-            layer.child(resize_handle(
-                corner().bottom_0().right_0(),
-                ResizeEdge::BottomRight,
-                CursorStyle::ResizeUpLeftDownRight,
-            ))
-        })
-}
-
-fn resize_handle(element: Div, edge: ResizeEdge, cursor: CursorStyle) -> Div {
-    element
-        .occlude()
-        .cursor(cursor)
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            cx.stop_propagation();
-            window.start_window_resize(edge);
-        })
 }

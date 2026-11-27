@@ -20,6 +20,12 @@ pub enum Action {
     Cancel,
     ListChats,
     ReadChat(String),
+    SendPrompt {
+        thread: Option<String>,
+        text: String,
+    },
+    StopTurn,
+    Frame(u64),
 }
 
 pub enum Status {
@@ -42,9 +48,23 @@ pub struct ChatMessage {
     pub text: String,
 }
 
+pub enum StreamChange {
+    Append(String),
+    Complete(Option<String>),
+}
+
 pub enum Update {
     Account(Status),
     Chats(Result<Vec<ChatSummary>>),
+    ThreadReady(String),
+    FrameNeeded(u64),
+    Stream(Vec<StreamChange>),
+    TurnEnded {
+        tail: Vec<StreamChange>,
+        notice: Option<String>,
+    },
+    StopFailed,
+
     Conversation {
         id: String,
         result: Result<Vec<ChatMessage>>,
@@ -202,11 +222,57 @@ async fn connect(actions: Receiver<Action>, statuses: &Sender<Update>) -> Result
                     )
                     .await?;
             }
+            Incoming::Action(Some(Action::SendPrompt { thread, text }))
+                if matches!(phase, Phase::SignedIn) =>
+            {
+                let cwd =
+                    std::env::current_dir().context("Could not resolve the working directory")?;
+                let (method, mut params) = match thread {
+                    Some(id) => (
+                        "thread/resume",
+                        json!({"threadId": id, "excludeTurns": true}),
+                    ),
+                    None => ("thread/start", json!({})),
+                };
+                params["cwd"] = json!(cwd);
+                params["approvalPolicy"] = json!("never");
+                params["sandbox"] = json!("read-only");
+                phase = rpc
+                    .request(method, params, Reply::PrepareTurn(text))
+                    .await?;
+            }
+            Incoming::Action(Some(Action::Frame(frame))) => {
+                if let Phase::Turning(turn) = &mut phase
+                    && turn.frame == frame
+                {
+                    turn.flush(statuses)?;
+                }
+            }
+            Incoming::Action(Some(Action::StopTurn)) => {
+                if let Phase::Turning(turn) = &mut phase
+                    && turn.interrupt.is_none()
+                {
+                    let id = rpc.next_id();
+                    rpc.send(json!({"id": id, "method": "turn/interrupt",
+                        "params": {"threadId": turn.thread, "turnId": turn.id}}))
+                        .await?;
+                    turn.interrupt = Some(id);
+                    turn.deadline = Instant::now() + RPC_TIMEOUT;
+                }
+            }
             Incoming::Action(Some(_)) => {}
             Incoming::Message(Some(line)) => {
                 let message = serde_json::from_str::<Value>(&line?)
                     .context("Codex sent an invalid JSON-RPC message")?;
-                phase = handle_message(&mut rpc, statuses, phase, message).await?;
+                if let Phase::Turning(turn) = &mut phase
+                    && (message.get("id").is_none() || message.get("method").is_none())
+                {
+                    if turn.message(statuses, &message)? {
+                        phase = Phase::SignedIn;
+                    }
+                } else {
+                    phase = handle_message(&mut rpc, statuses, phase, message).await?;
+                }
             }
         }
     }
@@ -230,14 +296,117 @@ enum Phase {
         deadline: Instant,
     },
     SignedIn,
+    Turning(Turn),
 }
 
 impl Phase {
     fn deadline(&self) -> Option<Instant> {
         match self {
             Self::Waiting { deadline, .. } | Self::Verifying { deadline, .. } => Some(*deadline),
+            Self::Turning(turn) => Some(turn.deadline),
             Self::SignedOut | Self::SignedIn => None,
         }
+    }
+}
+
+const TURN_TIMEOUT: Duration = Duration::from_secs(300);
+
+struct Turn {
+    thread: String,
+    id: String,
+    frame: u64,
+    pending: Vec<StreamChange>,
+    item: Option<String>,
+    interrupt: Option<u64>,
+    deadline: Instant,
+}
+
+impl Turn {
+    fn flush(&mut self, updates: &Sender<Update>) -> Result<()> {
+        if !self.pending.is_empty() {
+            updates.try_send(Update::Stream(std::mem::take(&mut self.pending)))?;
+        }
+        Ok(())
+    }
+
+    fn message(&mut self, updates: &Sender<Update>, message: &Value) -> Result<bool> {
+        if self.interrupt.is_some() && message["id"].as_u64() == self.interrupt {
+            if message.get("error").is_some() {
+                self.interrupt = None;
+                self.deadline = Instant::now() + TURN_TIMEOUT;
+                updates.try_send(Update::StopFailed)?;
+            }
+            return Ok(false);
+        }
+        let params = &message["params"];
+        if params["threadId"] != self.thread {
+            return Ok(false);
+        }
+        if self.interrupt.is_none() {
+            self.deadline = Instant::now() + TURN_TIMEOUT;
+        }
+        match message["method"].as_str() {
+            Some("item/agentMessage/delta") if params["turnId"] == self.id => {
+                if let Some(delta) = params["delta"].as_str().filter(|text| !text.is_empty()) {
+                    self.append(updates, params["itemId"].as_str(), delta)?;
+                }
+            }
+            Some("item/completed")
+                if params["turnId"] == self.id && params["item"]["type"] == "agentMessage" =>
+            {
+                let item = &params["item"];
+                if self.item.is_some() && item["id"].as_str() != self.item.as_deref() {
+                    self.push(updates, StreamChange::Complete(None))?;
+                }
+                self.item = None;
+                self.push(
+                    updates,
+                    StreamChange::Complete(item["text"].as_str().map(str::to_owned)),
+                )?;
+            }
+            Some("turn/completed") if params["turn"]["id"] == self.id => {
+                let notice = match params["turn"]["status"].as_str() {
+                    Some("completed") => None,
+                    Some("interrupted") => Some("Turn stopped.".into()),
+                    _ => Some(
+                        params["turn"]["error"]["message"]
+                            .as_str()
+                            .unwrap_or("Codex could not complete this turn.")
+                            .into(),
+                    ),
+                };
+                updates.try_send(Update::TurnEnded {
+                    tail: std::mem::take(&mut self.pending),
+                    notice,
+                })?;
+                return Ok(true);
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    fn append(&mut self, updates: &Sender<Update>, item: Option<&str>, text: &str) -> Result<()> {
+        if self.item.as_deref() != item {
+            if self.item.is_some() {
+                self.push(updates, StreamChange::Complete(None))?;
+            }
+            self.item = item.map(str::to_owned);
+        }
+        if let Some(StreamChange::Append(pending)) = self.pending.last_mut() {
+            pending.push_str(text);
+            Ok(())
+        } else {
+            self.push(updates, StreamChange::Append(text.into()))
+        }
+    }
+
+    fn push(&mut self, updates: &Sender<Update>, change: StreamChange) -> Result<()> {
+        if self.pending.is_empty() {
+            updates.try_send(Update::FrameNeeded(self.frame))?;
+        }
+        self.pending.push(change);
+        Ok(())
     }
 }
 
@@ -248,6 +417,8 @@ enum Reply {
     CancelLogin,
     ListChats,
     ReadChat(String),
+    PrepareTurn(String),
+    StartTurn { thread: String, early: Vec<Value> },
 }
 
 struct Rpc<W> {
@@ -278,8 +449,7 @@ impl<W: futures_lite::AsyncWrite + Unpin> Rpc<W> {
     }
 
     async fn request(&mut self, method: &str, params: Value, reply: Reply) -> Result<Phase> {
-        self.next_id += 1;
-        let id = self.next_id;
+        let id = self.next_id();
         self.send(json!({"id": id, "method": method, "params": params}))
             .await?;
         Ok(Phase::Waiting {
@@ -287,6 +457,11 @@ impl<W: futures_lite::AsyncWrite + Unpin> Rpc<W> {
             reply,
             deadline: Instant::now() + RPC_TIMEOUT,
         })
+    }
+
+    fn next_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
     }
 
     async fn read_account(&mut self, notice: Option<String>) -> Result<Phase> {
@@ -302,7 +477,7 @@ impl<W: futures_lite::AsyncWrite + Unpin> Rpc<W> {
 async fn handle_message(
     rpc: &mut Rpc<impl futures_lite::AsyncWrite + Unpin>,
     statuses: &Sender<Update>,
-    phase: Phase,
+    mut phase: Phase,
     message: Value,
 ) -> Result<Phase> {
     if let Some(method) = message["method"].as_str() {
@@ -313,6 +488,13 @@ async fn handle_message(
                 "error": {"code": -32601, "message": "Promptato does not support this request"}
             }))
             .await?;
+        } else if let Phase::Waiting {
+            reply: Reply::StartTurn { thread, early },
+            ..
+        } = &mut phase
+            && message["params"]["threadId"] == *thread
+        {
+            early.push(message);
         } else if method == "account/login/completed" {
             let params = &message["params"];
             if let Phase::Verifying { login_id, .. } = &phase
@@ -345,6 +527,13 @@ async fn handle_message(
                 bail!("Could not read account status (Codex error {code}). Use a recent Codex CLI");
             }
             Reply::CancelLogin => bail!("Could not cancel sign-in (Codex error {code})"),
+            Reply::PrepareTurn(_) | Reply::StartTurn { .. } => {
+                statuses.try_send(Update::TurnEnded {
+                    tail: Vec::new(),
+                    notice: Some(format!("Could not start the turn ({code}).")),
+                })?;
+                return Ok(Phase::SignedIn);
+            }
             Reply::ListChats => {
                 statuses.try_send(Update::Chats(Err(anyhow!(
                     "Could not load recent chats ({code})"
@@ -416,6 +605,45 @@ async fn handle_message(
             })
         }
         Reply::CancelLogin => rpc.read_account(None).await,
+        Reply::PrepareTurn(text) => {
+            let thread = result["thread"]["id"]
+                .as_str()
+                .context("Codex did not return a thread ID")?
+                .to_owned();
+            statuses.try_send(Update::ThreadReady(thread.clone()))?;
+            rpc.request(
+                "turn/start",
+                json!({
+                    "threadId": thread, "input": [{"type": "text", "text": text}],
+                }),
+                Reply::StartTurn {
+                    thread,
+                    early: Vec::new(),
+                },
+            )
+            .await
+        }
+        Reply::StartTurn { thread, early } => {
+            let turn_id = result["turn"]["id"]
+                .as_str()
+                .context("Codex did not return a turn ID")?;
+            let mut turn = Turn {
+                thread: thread.clone(),
+                id: turn_id.into(),
+                frame: *id,
+                pending: Vec::new(),
+                item: None,
+                interrupt: None,
+                deadline: Instant::now() + TURN_TIMEOUT,
+            };
+            for notification in early {
+                if turn.message(statuses, notification)? {
+                    return Ok(Phase::SignedIn);
+                }
+            }
+            Ok(Phase::Turning(turn))
+        }
+
         Reply::ListChats => {
             statuses.try_send(Update::Chats(read_chat_list(result)))?;
             Ok(Phase::SignedIn)
@@ -481,6 +709,66 @@ fn read_conversation(result: &Value) -> Result<Vec<ChatMessage>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coalesces_deltas_and_carries_pending_changes_into_completion() {
+        let (updates, events) = async_channel::unbounded();
+        let mut turn = Turn {
+            thread: "chat".into(),
+            id: "turn".into(),
+            frame: 42,
+            pending: Vec::new(),
+            item: None,
+            interrupt: None,
+            deadline: Instant::now() + TURN_TIMEOUT,
+        };
+        for delta in ["one", " two"] {
+            assert!(!turn.message(&updates, &json!({
+                "method": "item/agentMessage/delta",
+                "params": {"threadId": "chat", "turnId": "turn", "itemId": "reply", "delta": delta}
+            })).unwrap());
+        }
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Update::FrameNeeded(42)
+        ));
+        assert!(events.is_empty());
+        turn.flush(&updates).unwrap();
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Update::Stream(changes) if matches!(changes.as_slice(),
+                [StreamChange::Append(text)] if text == "one two")
+        ));
+        turn.message(
+            &updates,
+            &json!({
+                "method": "item/completed",
+                "params": {"threadId": "chat", "turnId": "turn",
+                    "item": {"id": "reply", "type": "agentMessage", "text": "one two"}}
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Update::FrameNeeded(42)
+        ));
+        assert!(
+            turn.message(
+                &updates,
+                &json!({
+                    "method": "turn/completed",
+                    "params": {"threadId": "chat", "turn": {"id": "turn", "status": "completed"}}
+                })
+            )
+            .unwrap()
+        );
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Update::TurnEnded { tail, notice: None } if matches!(tail.as_slice(),
+                [StreamChange::Complete(Some(text))] if text == "one two")
+        ));
+        assert!(events.is_empty());
+    }
 
     #[test]
     fn replies_to_server_request_while_login_is_pending() {

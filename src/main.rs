@@ -6,15 +6,19 @@ use app_server::{Action, Status, VERIFICATION_URL};
 use chrome::{
     ACCENT, BACKGROUND, BORDER, HOVER, MUTED, Menu, SURFACE, TEXT, TITLE_HEIGHT, WindowCommand,
 };
-use gpui::{
-    Application, Bounds, ClipboardItem, Context, Decorations, Div, FocusHandle, FontWeight,
-    MouseButton, Stateful, Task, Window, WindowBounds, WindowDecorations, WindowOptions, deferred,
-    div, prelude::*, px, rgb, size,
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{InputEvent, TextareaState};
+use gpui_kit::component::theme::{Theme, ThemeMode};
+use gpui_kit::{
+    Bounds, ClipboardItem, Context, Decorations, Div, Entity, FocusHandle, FontWeight, MouseButton,
+    Task, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions,
+    deferred, div, prelude::*, px, rgb, size,
 };
 
 struct Promptato {
     status: Status,
     workspace: workspace::Workspace,
+    composer: Entity<TextareaState>,
     menu: Option<Menu>,
     focus: FocusHandle,
     code_copied: bool,
@@ -23,21 +27,38 @@ struct Promptato {
 }
 
 impl Promptato {
-    fn new(cx: &mut Context<Self>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let composer = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 6)
+                .placeholder("Message Codex")
+                .submit_on_enter(true)
+        });
+        cx.subscribe_in(
+            &composer,
+            window,
+            |view, _, event, window, cx| match event {
+                InputEvent::PressEnter { shift: false, .. } => view.submit_prompt(window, cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            },
+        )
+        .detach();
         let mut view = Self {
             status: Status::Connecting,
             workspace: workspace::Workspace::default(),
+            composer,
             menu: None,
             focus: cx.focus_handle(),
             code_copied: false,
             actions: None,
             backend: None,
         };
-        view.connect(cx);
+        view.connect(window, cx);
         view
     }
 
-    fn connect(&mut self, cx: &mut Context<Self>) {
+    fn connect(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.status = Status::Connecting;
         self.workspace = workspace::Workspace::default();
         let (actions, commands) = async_channel::bounded(4);
@@ -48,12 +69,11 @@ impl Promptato {
                 .spawn(app_server::run(commands, statuses)),
         );
 
-        cx.spawn(async move |view, cx| {
+        cx.spawn_in(window, async move |view, cx| {
             while let Ok(update) = updates.recv().await {
-                if view
-                    .update(cx, |view, cx| {
-                        view.apply_update(update);
-                        cx.notify();
+                if cx
+                    .update(|window, cx| {
+                        view.update(cx, |view, cx| view.apply_update(update, window, cx))
                     })
                     .is_err()
                 {
@@ -110,7 +130,7 @@ impl Promptato {
                 .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
                 .when(is_open, |trigger| trigger.bg(rgb(HOVER)))
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    window.focus(&view.focus);
+                    window.focus(&view.focus, cx);
                     view.menu = (!is_open).then_some(menu);
                     cx.notify();
                 }));
@@ -162,7 +182,7 @@ impl Promptato {
         bar = bar.child(div().flex_1().h_full().when(client_decorated, |area| {
             area.on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
+                cx.listener(|view, event: &gpui_kit::MouseDownEvent, window, cx| {
                     view.dismiss_menu(cx);
                     if event.click_count == 2 && window.window_controls().maximize {
                         window.zoom_window();
@@ -209,19 +229,13 @@ impl Promptato {
     }
 }
 
-fn button(id: &'static str, label: &'static str, primary: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .cursor_pointer()
-        .px_4()
-        .py_2()
-        .rounded_md()
-        .text_sm()
-        .font_weight(FontWeight::SEMIBOLD)
-        .bg(rgb(if primary { ACCENT } else { HOVER }))
-        .hover(move |style| style.bg(rgb(if primary { 0x292929 } else { 0xe3e3e3 })))
-        .text_color(rgb(if primary { 0xffffff } else { TEXT }))
-        .child(label)
+fn button(id: &'static str, label: &'static str, primary: bool) -> Button {
+    let button = Button::new(id).label(label);
+    if primary {
+        button.primary()
+    } else {
+        button.secondary()
+    }
 }
 
 impl Promptato {
@@ -298,7 +312,7 @@ impl Promptato {
                 .child(div().text_sm().child(error.clone()))
                 .child(
                     button("retry", "Reconnect", true)
-                        .on_click(cx.listener(|view, _, _, cx| view.connect(cx))),
+                        .on_click(cx.listener(|view, _, window, cx| view.connect(window, cx))),
                 ),
         };
 
@@ -331,12 +345,8 @@ impl Promptato {
 impl Render for Promptato {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = match &self.status {
-            Status::SignedIn { email, plan } => self.workspace(email, plan, cx),
+            Status::SignedIn { email, plan } => self.workspace(email, plan, window, cx),
             _ => self.account_setup(cx),
-        };
-        let tiling = match window.window_decorations() {
-            Decorations::Client { tiling } => Some(tiling),
-            Decorations::Server => None,
         };
         div()
             .relative()
@@ -344,7 +354,7 @@ impl Render for Promptato {
             .flex()
             .flex_col()
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|view, event: &gpui_kit::KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" {
                     view.dismiss_menu(cx);
                 }
@@ -364,26 +374,27 @@ impl Render for Promptato {
                     )
                     .child(page),
             )
-            .when_some(tiling, |root, tiling| {
-                root.child(chrome::resize_handles(tiling))
-            })
     }
 }
 
 fn main() {
-    Application::new().run(|cx| {
+    gpui_kit::application().run(|cx| {
+        gpui_kit::init(cx);
+        Theme::change(ThemeMode::Light, None, cx);
         let bounds = Bounds::centered(None, size(px(960.), px(640.)), cx);
-        cx.open_window(
+        gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_decorations: Some(WindowDecorations::Client),
+                window_background: WindowBackgroundAppearance::Transparent,
                 window_min_size: Some(size(px(420.), px(360.))),
                 app_id: Some("com.github.jlerche.promptato".into()),
                 ..Default::default()
             },
+            cx,
             |window, cx| {
                 window.set_window_title("Promptato");
-                cx.new(Promptato::new)
+                cx.new(|cx| Promptato::new(window, cx))
             },
         )
         .expect("failed to open the Promptato window");
