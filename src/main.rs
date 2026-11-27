@@ -1,21 +1,372 @@
+mod app_server;
+mod chrome;
+mod workspace;
+
+use app_server::{Action, Status, VERIFICATION_URL};
+use chrome::{
+    ACCENT, BACKGROUND, BORDER, HOVER, MUTED, Menu, SURFACE, TEXT, TITLE_HEIGHT, WindowCommand,
+};
 use gpui::{
-    Application, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb,
-    size,
+    Application, Bounds, ClipboardItem, Context, Decorations, Div, FocusHandle, FontWeight,
+    MouseButton, Stateful, Task, Window, WindowBounds, WindowDecorations, WindowOptions, deferred,
+    div, prelude::*, px, rgb, size,
 };
 
-struct Promptato;
+struct Promptato {
+    status: Status,
+    workspace: workspace::Workspace,
+    menu: Option<Menu>,
+    focus: FocusHandle,
+    code_copied: bool,
+    actions: Option<async_channel::Sender<Action>>,
+    backend: Option<Task<()>>,
+}
 
-impl Render for Promptato {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+impl Promptato {
+    fn new(cx: &mut Context<Self>) -> Self {
+        let mut view = Self {
+            status: Status::Connecting,
+            workspace: workspace::Workspace::default(),
+            menu: None,
+            focus: cx.focus_handle(),
+            code_copied: false,
+            actions: None,
+            backend: None,
+        };
+        view.connect(cx);
+        view
+    }
+
+    fn connect(&mut self, cx: &mut Context<Self>) {
+        self.status = Status::Connecting;
+        self.workspace = workspace::Workspace::default();
+        let (actions, commands) = async_channel::bounded(4);
+        let (statuses, updates) = async_channel::unbounded();
+        self.actions = Some(actions);
+        self.backend = Some(
+            cx.background_executor()
+                .spawn(app_server::run(commands, statuses)),
+        );
+
+        cx.spawn(async move |view, cx| {
+            while let Ok(update) = updates.recv().await {
+                if view
+                    .update(cx, |view, cx| {
+                        view.apply_update(update);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn dismiss_menu(&mut self, cx: &mut Context<Self>) {
+        if self.menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn title_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let client_decorated = matches!(window.window_decorations(), Decorations::Client { .. });
+        let controls = window.window_controls();
+        let maximized = window.is_maximized();
+        let mut bar = div()
+            .relative()
+            .h(px(TITLE_HEIGHT))
+            .w_full()
+            .flex_none()
+            .flex()
+            .items_center()
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .text_sm()
+            .when(matches!(self.status, Status::SignedIn { .. }), |bar| {
+                bar.child(self.sidebar_toggle(cx))
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .child(div().size(px(9.)).rounded_sm().bg(rgb(ACCENT)))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Promptato")),
+            );
+
+        for menu in [Menu::File, Menu::Window] {
+            let is_open = self.menu == Some(menu);
+            let trigger = div()
+                .id(menu.label())
+                .flex()
+                .h_full()
+                .items_center()
+                .px_3()
+                .text_color(rgb(if is_open { TEXT } else { MUTED }))
+                .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+                .when(is_open, |trigger| trigger.bg(rgb(HOVER)))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    window.focus(&view.focus);
+                    view.menu = (!is_open).then_some(menu);
+                    cx.notify();
+                }));
+
+            let mut group = div().relative().h_full().child(trigger.child(menu.label()));
+            if is_open {
+                let mut popup = div()
+                    .absolute()
+                    .top(px(TITLE_HEIGHT + 4.))
+                    .left_0()
+                    .w(px(184.))
+                    .occlude()
+                    .p_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(SURFACE))
+                    .shadow_lg();
+                let commands = match menu {
+                    Menu::File => &[WindowCommand::Close][..],
+                    Menu::Window => &[WindowCommand::Minimize, WindowCommand::Maximize][..],
+                };
+                for &command in commands {
+                    if matches!(command, WindowCommand::Minimize) && !controls.minimize
+                        || matches!(command, WindowCommand::Maximize) && !controls.maximize
+                    {
+                        continue;
+                    }
+                    let label = command.label(maximized);
+                    popup = popup.child(
+                        div()
+                            .id(label)
+                            .px_3()
+                            .py_2()
+                            .rounded_sm()
+                            .hover(|style| style.bg(rgb(HOVER)))
+                            .child(label)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.dismiss_menu(cx);
+                                command.run(window);
+                            })),
+                    );
+                }
+                group = group.child(deferred(popup));
+            }
+            bar = bar.child(group);
+        }
+
+        bar = bar.child(div().flex_1().h_full().when(client_decorated, |area| {
+            area.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
+                    view.dismiss_menu(cx);
+                    if event.click_count == 2 && window.window_controls().maximize {
+                        window.zoom_window();
+                    } else {
+                        window.start_window_move();
+                    }
+                }),
+            )
+            .on_mouse_down(MouseButton::Right, |event, window, _| {
+                window.show_window_menu(event.position);
+            })
+        }));
+
+        if client_decorated {
+            for (command, supported) in [
+                (WindowCommand::Minimize, controls.minimize),
+                (WindowCommand::Maximize, controls.maximize),
+                (WindowCommand::Close, true),
+            ] {
+                if supported {
+                    bar = bar.child(command.button(maximized).on_click(cx.listener(
+                        move |view, _, window, cx| {
+                            view.dismiss_menu(cx);
+                            command.run(window);
+                        },
+                    )));
+                }
+            }
+        }
+        bar
+    }
+
+    fn queue(&self, action: Action) -> bool {
+        self.actions
+            .as_ref()
+            .is_some_and(|actions| actions.try_send(action).is_ok())
+    }
+
+    fn send(&mut self, action: Action, status: Status, cx: &mut Context<Self>) {
+        if self.queue(action) {
+            self.status = status;
+            cx.notify();
+        }
+    }
+}
+
+fn button(id: &'static str, label: &'static str, primary: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .px_4()
+        .py_2()
+        .rounded_md()
+        .text_sm()
+        .font_weight(FontWeight::SEMIBOLD)
+        .bg(rgb(if primary { ACCENT } else { HOVER }))
+        .hover(move |style| style.bg(rgb(if primary { 0x292929 } else { 0xe3e3e3 })))
+        .text_color(rgb(if primary { 0xffffff } else { TEXT }))
+        .child(label)
+}
+
+impl Promptato {
+    fn account_setup(&self, cx: &mut Context<Self>) -> Div {
+        let content = match &self.status {
+            Status::Connecting => div().child("Connecting to Codex…"),
+            Status::SignedOut(notice) => div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_4()
+                .when_some(notice.clone(), |content, notice| {
+                    content.child(div().text_sm().text_color(rgb(MUTED)).child(notice))
+                })
+                .child(button("sign-in", "Sign in with ChatGPT", true).on_click(
+                    cx.listener(|view, _, _, cx| view.send(Action::SignIn, Status::Starting, cx)),
+                )),
+            Status::Starting => div().child("Requesting a device code…"),
+            Status::Verify { code } => {
+                let copy_label = if self.code_copied {
+                    "Copied"
+                } else {
+                    "Copy code"
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_4()
+                    .child("Enter this code on the ChatGPT verification page.")
+                    .child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(HOVER))
+                            .text_color(rgb(ACCENT))
+                            .text_2xl()
+                            .child(code.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .justify_center()
+                            .gap_2()
+                            .child(
+                                button("verify", "Open verification page", true)
+                                    .on_click(|_, _, cx| cx.open_url(VERIFICATION_URL)),
+                            )
+                            .child(button("copy-code", copy_label, false).on_click(cx.listener(
+                                |view, _, _, cx| {
+                                    if let Status::Verify { code } = &view.status {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            code.clone(),
+                                        ));
+                                        view.code_copied = true;
+                                        cx.notify();
+                                    }
+                                },
+                            )))
+                            .child(button("cancel", "Cancel", false).on_click(cx.listener(
+                                |view, _, _, cx| view.send(Action::Cancel, Status::Canceling, cx),
+                            ))),
+                    )
+            }
+            Status::Canceling => div().child("Canceling sign-in…"),
+            Status::SignedIn { .. } => unreachable!("signed-in account renders the workspace"),
+            Status::Disconnected(error) => div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_4()
+                .child(div().text_sm().child(error.clone()))
+                .child(
+                    button("retry", "Reconnect", true)
+                        .on_click(cx.listener(|view, _, _, cx| view.connect(cx))),
+                ),
+        };
+
         div()
             .size_full()
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgb(0x18181b))
-            .text_color(rgb(0xf4f4f5))
-            .text_xl()
-            .child("Promptato")
+            .p_6()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(480.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .text_center()
+                    .gap_5()
+                    .child(
+                        div()
+                            .text_2xl()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("ChatGPT account"),
+                    )
+                    .child(content),
+            )
+    }
+}
+
+impl Render for Promptato {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = match &self.status {
+            Status::SignedIn { email, plan } => self.workspace(email, plan, cx),
+            _ => self.account_setup(cx),
+        };
+        let tiling = match window.window_decorations() {
+            Decorations::Client { tiling } => Some(tiling),
+            Decorations::Server => None,
+        };
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    view.dismiss_menu(cx);
+                }
+            }))
+            .bg(rgb(BACKGROUND))
+            .text_color(rgb(TEXT))
+            .child(self.title_bar(window, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, _, _, cx| {
+                            view.dismiss_menu(cx);
+                        }),
+                    )
+                    .child(page),
+            )
+            .when_some(tiling, |root, tiling| {
+                root.child(chrome::resize_handles(tiling))
+            })
     }
 }
 
@@ -25,11 +376,14 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_decorations: Some(WindowDecorations::Client),
+                window_min_size: Some(size(px(420.), px(360.))),
+                app_id: Some("com.github.jlerche.promptato".into()),
                 ..Default::default()
             },
             |window, cx| {
                 window.set_window_title("Promptato");
-                cx.new(|_| Promptato)
+                cx.new(Promptato::new)
             },
         )
         .expect("failed to open the Promptato window");
