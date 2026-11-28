@@ -1,5 +1,11 @@
 mod app_server;
+mod attachments;
+mod chat_search;
 mod chrome;
+mod projects;
+mod review;
+mod search_view;
+mod window_preferences;
 mod workspace;
 
 use app_server::{Action, Status, VERIFICATION_URL};
@@ -7,27 +13,37 @@ use chrome::{
     ACCENT, BACKGROUND, BORDER, HOVER, MUTED, Menu, SURFACE, TEXT, TITLE_HEIGHT, WindowCommand,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{InputEvent, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{
-    Bounds, ClipboardItem, Context, Decorations, Div, Entity, FocusHandle, FontWeight, MouseButton,
-    Task, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions,
-    deferred, div, prelude::*, px, rgb, size,
+    ClipboardItem, Context, Decorations, Div, Entity, FocusHandle, FontWeight, MouseButton, Task,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions, deferred,
+    div, prelude::*, px, rgb,
 };
 
 struct Promptato {
     status: Status,
     workspace: workspace::Workspace,
     composer: Entity<TextareaState>,
+    goal_input: Entity<InputState>,
+    search: search_view::SearchView,
     menu: Option<Menu>,
     focus: FocusHandle,
     code_copied: bool,
     actions: Option<async_channel::Sender<Action>>,
     backend: Option<Task<()>>,
+    shutdown: Option<async_channel::Sender<()>>,
+    closing: bool,
+    window_saved: bool,
+    window_preferences: window_preferences::WindowPreferences,
 }
 
 impl Promptato {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        window: &mut Window,
+        window_preferences: window_preferences::WindowPreferences,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 6)
@@ -44,17 +60,33 @@ impl Promptato {
             },
         )
         .detach();
+        let goal_input = cx.new(|cx| InputState::new(window, cx).placeholder("Describe the goal"));
         let mut view = Self {
             status: Status::Connecting,
             workspace: workspace::Workspace::default(),
             composer,
+            goal_input,
+            search: search_view::SearchView::new(window, cx),
             menu: None,
             focus: cx.focus_handle(),
             code_copied: false,
             actions: None,
             backend: None,
+            shutdown: None,
+            closing: false,
+            window_saved: false,
+            window_preferences,
         };
+        window.focus(&view.focus, cx);
         view.connect(window, cx);
+        cx.observe_window_bounds(window, |view, window, _| view.track_window_size(window))
+            .detach();
+        let handle = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            handle
+                .update(cx, |view, cx| view.close(window, cx))
+                .is_err()
+        });
         view
     }
 
@@ -63,10 +95,12 @@ impl Promptato {
         self.workspace = workspace::Workspace::default();
         let (actions, commands) = async_channel::bounded(4);
         let (statuses, updates) = async_channel::unbounded();
+        let (shutdown, closing) = async_channel::bounded(1);
+        self.shutdown = Some(shutdown.clone());
         self.actions = Some(actions);
         self.backend = Some(
             cx.background_executor()
-                .spawn(app_server::run(commands, statuses)),
+                .spawn(app_server::run(commands, closing, statuses)),
         );
 
         cx.spawn_in(window, async move |view, cx| {
@@ -80,9 +114,72 @@ impl Promptato {
                     break;
                 }
             }
+            let _ = cx.update(|window, cx| {
+                let _ = view.update(cx, |view, _| {
+                    if view
+                        .shutdown
+                        .as_ref()
+                        .is_some_and(|current| current.same_channel(&shutdown))
+                    {
+                        view.shutdown = None;
+                        if view.closing && view.window_saved {
+                            window.remove_window();
+                        }
+                    }
+                });
+            });
         })
         .detach();
         cx.notify();
+    }
+
+    fn track_window_size(&mut self, window: &Window) {
+        if let WindowBounds::Windowed(bounds) = window.window_bounds() {
+            self.window_preferences.size = bounds.size;
+        }
+    }
+
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        self.closing = true;
+        self.track_window_size(window);
+        self.window_preferences.maximized = window.is_maximized();
+
+        let preferences = self.window_preferences;
+        let save = cx
+            .background_executor()
+            .spawn(async move { preferences.save() });
+        if let Some(shutdown) = &self.shutdown {
+            shutdown.close();
+        }
+
+        cx.spawn_in(window, async move |view, cx| {
+            let _ = save.await;
+            let _ = cx.update(|window, cx| {
+                let _ = view.update(cx, |view, _| {
+                    view.window_saved = true;
+                    if view.shutdown.is_none() {
+                        window.remove_window();
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn window_command(
+        &mut self,
+        command: WindowCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(command, WindowCommand::Close) {
+            self.close(window, cx);
+        } else {
+            command.run(window);
+        }
     }
 
     fn dismiss_menu(&mut self, cx: &mut Context<Self>) {
@@ -170,7 +267,7 @@ impl Promptato {
                             .child(label)
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.dismiss_menu(cx);
-                                command.run(window);
+                                view.window_command(command, window, cx);
                             })),
                     );
                 }
@@ -206,7 +303,7 @@ impl Promptato {
                     bar = bar.child(command.button(maximized).on_click(cx.listener(
                         move |view, _, window, cx| {
                             view.dismiss_menu(cx);
-                            command.run(window);
+                            view.window_command(command, window, cx);
                         },
                     )));
                 }
@@ -229,7 +326,7 @@ impl Promptato {
     }
 }
 
-fn button(id: &'static str, label: &'static str, primary: bool) -> Button {
+fn button(id: impl Into<gpui_kit::ElementId>, label: &'static str, primary: bool) -> Button {
     let button = Button::new(id).label(label);
     if primary {
         button.primary()
@@ -354,6 +451,36 @@ impl Render for Promptato {
             .flex()
             .flex_col()
             .track_focus(&self.focus)
+            .on_action(
+                cx.listener(|view, _: &search_view::OpenSearch, window, cx| {
+                    view.show_search(window, cx)
+                }),
+            )
+            .on_action(cx.listener(|view, _: &search_view::NewChat, window, cx| {
+                view.shortcut_new_chat(window, cx)
+            }))
+            .on_action(
+                cx.listener(|view, _: &search_view::ToggleSidebar, _, cx| view.toggle_sidebar(cx)),
+            )
+            .on_action(
+                cx.listener(|view, _: &search_view::OpenSettings, window, cx| {
+                    view.shortcut_settings(window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|view, _: &search_view::CloseWindow, window, cx| {
+                    view.close(window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|view, _: &search_view::FocusComposer, window, cx| {
+                    view.focus_composer(window, cx)
+                }),
+            )
+            .on_action(cx.listener(|view, _: &search_view::StopTurn, _, cx| view.stop_turn(cx)))
+            .on_action(
+                cx.listener(|view, _: &search_view::ToggleChanges, _, cx| view.toggle_changes(cx)),
+            )
             .on_key_down(cx.listener(|view, event: &gpui_kit::KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" {
                     view.dismiss_menu(cx);
@@ -374,30 +501,53 @@ impl Render for Promptato {
                     )
                     .child(page),
             )
+            .when(self.search.open, |root| root.child(self.search_overlay(cx)))
     }
 }
 
 fn main() {
-    gpui_kit::application().run(|cx| {
-        gpui_kit::init(cx);
-        Theme::change(ThemeMode::Light, None, cx);
-        let bounds = Bounds::centered(None, size(px(960.), px(640.)), cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_decorations: Some(WindowDecorations::Client),
-                window_background: WindowBackgroundAppearance::Transparent,
-                window_min_size: Some(size(px(420.), px(360.))),
-                app_id: Some("com.github.jlerche.promptato".into()),
-                ..Default::default()
-            },
-            cx,
-            |window, cx| {
-                window.set_window_title("Promptato");
-                cx.new(|cx| Promptato::new(window, cx))
-            },
-        )
-        .expect("failed to open the Promptato window");
-        cx.activate(true);
-    });
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(|cx| {
+            gpui_kit::init(cx);
+            search_view::bind_keys(cx);
+            Theme::change(ThemeMode::Light, None, cx);
+            let load = cx
+                .background_executor()
+                .spawn(async { window_preferences::WindowPreferences::load() });
+            cx.spawn(async move |cx| {
+                let preferences = load.await;
+                cx.update(|cx| {
+                    let bounds = preferences.bounds(cx);
+                    let mut preferences = preferences;
+                    preferences.size = bounds.size;
+                    gpui_kit::open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(bounds)),
+                            window_decorations: Some(WindowDecorations::Client),
+                            window_background: WindowBackgroundAppearance::Transparent,
+                            window_min_size: Some(window_preferences::MIN_SIZE),
+                            app_id: Some("com.github.jlerche.promptato".into()),
+                            ..Default::default()
+                        },
+                        cx,
+                        |window, cx| {
+                            window.set_window_title("Promptato");
+                            if preferences.maximized {
+                                // The window manager can maximize the window once its surface is mapped.
+                                window.on_next_frame(|window, _| {
+                                    if !window.is_maximized() {
+                                        window.zoom_window();
+                                    }
+                                });
+                            }
+                            cx.new(|cx| Promptato::new(window, preferences, cx))
+                        },
+                    )
+                    .expect("failed to open the Promptato window");
+                    cx.activate(true);
+                });
+            })
+            .detach();
+        });
 }

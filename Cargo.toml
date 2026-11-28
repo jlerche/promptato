@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-gpui-kit = "0.11.0"
+gpui-kit = { version = "0.11.0", features = ["tree-sitter-languages"] }
 anyhow = "1"
 async-channel = "2"
 async-io = "2"
