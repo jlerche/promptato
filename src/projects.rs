@@ -14,14 +14,9 @@ pub fn load(profile: &Path) -> Result<Vec<PathBuf>> {
 }
 
 pub fn folder(path: &Path) -> Result<PathBuf> {
-    let folder = path
-        .canonicalize()
-        .context("Could not open the project folder")?;
+    let folder = path.canonicalize().context("Could not open the project folder")?;
     ensure!(folder.is_dir(), "Choose a directory for this project");
-    ensure!(
-        folder.to_str().is_some(),
-        "The project path must be valid UTF-8"
-    );
+    ensure!(folder.to_str().is_some(), "The project path must be valid UTF-8");
     Ok(folder)
 }
 
@@ -57,14 +52,15 @@ mod tests {
     use super::*;
 
     #[test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Fixture failures should fail this existing test at the assertion site."
+    )]
     fn project_aliases_are_deduplicated_and_removal_preserves_the_folder() {
         let root = std::env::temp_dir().join(format!(
             "promptato-project-test-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
         ));
         let profile = root.join("profile");
         let project = root.join("project");
@@ -81,10 +77,7 @@ mod tests {
         assert!(add(&profile, &project.join("file.txt")).is_err());
         assert!(remove(&profile, &folder).unwrap().is_empty());
         assert!(load(&profile).unwrap().is_empty());
-        assert_eq!(
-            fs::read_to_string(project.join("file.txt")).unwrap(),
-            "keep me"
-        );
+        assert_eq!(fs::read_to_string(project.join("file.txt")).unwrap(), "keep me");
 
         fs::remove_dir_all(root).unwrap();
     }

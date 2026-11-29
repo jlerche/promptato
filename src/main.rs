@@ -1,7 +1,11 @@
+//! Promptato desktop application.
 mod app_server;
 mod attachments;
+mod browser;
 mod chat_search;
 mod chrome;
+mod codex_profile;
+mod codex_projects;
 mod projects;
 mod review;
 mod search_view;
@@ -35,7 +39,9 @@ struct Promptato {
     shutdown: Option<async_channel::Sender<()>>,
     closing: bool,
     window_saved: bool,
+    window_saves: async_channel::Sender<window_preferences::SaveWindow>,
     window_preferences: window_preferences::WindowPreferences,
+    active_profile: codex_profile::CodexProfile,
 }
 
 impl Promptato {
@@ -50,17 +56,15 @@ impl Promptato {
                 .placeholder("Message Codex")
                 .submit_on_enter(true)
         });
-        cx.subscribe_in(
-            &composer,
-            window,
-            |view, _, event, window, cx| match event {
-                InputEvent::PressEnter { shift: false, .. } => view.submit_prompt(window, cx),
-                InputEvent::Change => cx.notify(),
-                _ => {}
-            },
-        )
+        cx.subscribe_in(&composer, window, |view, _, event, window, cx| match event {
+            InputEvent::PressEnter { shift: false, .. } => view.submit_prompt(window, cx),
+            InputEvent::Change => cx.notify(),
+            _ => {}
+        })
         .detach();
         let goal_input = cx.new(|cx| InputState::new(window, cx).placeholder("Describe the goal"));
+        let (window_saves, changes) = async_channel::unbounded();
+        cx.background_executor().spawn(window_preferences::save_changes(changes)).detach();
         let mut view = Self {
             status: Status::Connecting,
             workspace: workspace::Workspace::default(),
@@ -75,21 +79,25 @@ impl Promptato {
             shutdown: None,
             closing: false,
             window_saved: false,
+            window_saves,
+            active_profile: window_preferences.codex_profile,
             window_preferences,
         };
         window.focus(&view.focus, cx);
         view.connect(window, cx);
-        cx.observe_window_bounds(window, |view, window, _| view.track_window_size(window))
+        cx.observe_window_bounds(window, |view, window, _| view.save_window_resize(window))
             .detach();
         let handle = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
-            handle
-                .update(cx, |view, cx| view.close(window, cx))
-                .is_err()
+            handle.update(cx, |view, cx| view.close(window, cx)).is_err()
         });
         view
     }
 
+    #[expect(
+        clippy::excessive_nesting,
+        reason = "Existing callback and protocol branches stay together during lint adoption."
+    )]
     fn connect(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.status = Status::Connecting;
         self.workspace = workspace::Workspace::default();
@@ -98,10 +106,12 @@ impl Promptato {
         let (shutdown, closing) = async_channel::bounded(1);
         self.shutdown = Some(shutdown.clone());
         self.actions = Some(actions);
-        self.backend = Some(
-            cx.background_executor()
-                .spawn(app_server::run(commands, closing, statuses)),
-        );
+        self.backend = Some(cx.background_executor().spawn(app_server::run(
+            self.active_profile,
+            commands,
+            closing,
+            statuses,
+        )));
 
         cx.spawn_in(window, async move |view, cx| {
             while let Ok(update) = updates.recv().await {
@@ -116,10 +126,7 @@ impl Promptato {
             }
             let _ = cx.update(|window, cx| {
                 let _ = view.update(cx, |view, _| {
-                    if view
-                        .shutdown
-                        .as_ref()
-                        .is_some_and(|current| current.same_channel(&shutdown))
+                    if view.shutdown.as_ref().is_some_and(|current| current.same_channel(&shutdown))
                     {
                         view.shutdown = None;
                         if view.closing && view.window_saved {
@@ -134,29 +141,51 @@ impl Promptato {
     }
 
     fn track_window_size(&mut self, window: &Window) {
-        if let WindowBounds::Windowed(bounds) = window.window_bounds() {
+        self.window_preferences.maximized = window.is_maximized();
+        if !self.window_preferences.maximized
+            && let WindowBounds::Windowed(bounds) = window.inner_window_bounds()
+        {
             self.window_preferences.size = bounds.size;
         }
     }
 
-    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn save_window_resize(&mut self, window: &Window) {
+        if self.closing {
+            return;
+        }
+        let before = (self.window_preferences.size, self.window_preferences.maximized);
+        self.track_window_size(window);
+        if before != (self.window_preferences.size, self.window_preferences.maximized) {
+            self.save_preferences();
+        }
+    }
+
+    fn save_preferences(&self) {
+        let _ = self
+            .window_saves
+            .try_send(window_preferences::SaveWindow::Changed(self.window_preferences.clone()));
+    }
+
+    #[expect(
+        clippy::excessive_nesting,
+        reason = "Existing callback and protocol branches stay together during lint adoption."
+    )]
+    fn close(&mut self, window: &Window, cx: &Context<Self>) {
         if self.closing {
             return;
         }
         self.closing = true;
         self.track_window_size(window);
-        self.window_preferences.maximized = window.is_maximized();
-
-        let preferences = self.window_preferences;
-        let save = cx
-            .background_executor()
-            .spawn(async move { preferences.save() });
+        let (done, saved) = async_channel::bounded(1);
+        let _ = self
+            .window_saves
+            .try_send(window_preferences::SaveWindow::Close(self.window_preferences.clone(), done));
         if let Some(shutdown) = &self.shutdown {
             shutdown.close();
         }
 
         cx.spawn_in(window, async move |view, cx| {
-            let _ = save.await;
+            let _ = saved.recv().await;
             let _ = cx.update(|window, cx| {
                 let _ = view.update(cx, |view, _| {
                     view.window_saved = true;
@@ -169,12 +198,7 @@ impl Promptato {
         .detach();
     }
 
-    fn window_command(
-        &mut self,
-        command: WindowCommand,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn window_command(&mut self, command: WindowCommand, window: &mut Window, cx: &Context<Self>) {
         if matches!(command, WindowCommand::Close) {
             self.close(window, cx);
         } else {
@@ -188,7 +212,15 @@ impl Promptato {
         }
     }
 
-    fn title_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    #[expect(
+        clippy::excessive_nesting,
+        reason = "Existing callback and protocol branches stay together during lint adoption."
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep the existing control flow together while adopting the lint policy."
+    )]
+    fn title_bar(&self, window: &Window, cx: &Context<Self>) -> Div {
         let client_decorated = matches!(window.window_decorations(), Decorations::Client { .. });
         let controls = window.window_controls();
         let maximized = window.is_maximized();
@@ -313,9 +345,7 @@ impl Promptato {
     }
 
     fn queue(&self, action: Action) -> bool {
-        self.actions
-            .as_ref()
-            .is_some_and(|actions| actions.try_send(action).is_ok())
+        self.actions.as_ref().is_some_and(|actions| actions.try_send(action).is_ok())
     }
 
     fn send(&mut self, action: Action, status: Status, cx: &mut Context<Self>) {
@@ -328,15 +358,15 @@ impl Promptato {
 
 fn button(id: impl Into<gpui_kit::ElementId>, label: &'static str, primary: bool) -> Button {
     let button = Button::new(id).label(label);
-    if primary {
-        button.primary()
-    } else {
-        button.secondary()
-    }
+    if primary { button.primary() } else { button.secondary() }
 }
 
 impl Promptato {
-    fn account_setup(&self, cx: &mut Context<Self>) -> Div {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep the existing control flow together while adopting the lint policy."
+    )]
+    fn account_setup(&self, cx: &Context<Self>) -> Div {
         let content = match &self.status {
             Status::Connecting => div().child("Connecting to Codex…"),
             Status::SignedOut(notice) => div()
@@ -352,11 +382,7 @@ impl Promptato {
                 )),
             Status::Starting => div().child("Requesting a device code…"),
             Status::Verify { code } => {
-                let copy_label = if self.code_copied {
-                    "Copied"
-                } else {
-                    "Copy code"
-                };
+                let copy_label = if self.code_copied { "Copied" } else { "Copy code" };
                 div()
                     .flex()
                     .flex_col()
@@ -413,29 +439,22 @@ impl Promptato {
                 ),
         };
 
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_6()
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(480.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .text_center()
-                    .gap_5()
-                    .child(
-                        div()
-                            .text_2xl()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("ChatGPT account"),
-                    )
-                    .child(content),
-            )
+        div().size_full().flex().items_center().justify_center().p_6().child(
+            div()
+                .w_full()
+                .max_w(px(480.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .text_center()
+                .gap_5()
+                .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).child("ChatGPT account"))
+                .child(content)
+                .when(
+                    matches!(self.status, Status::SignedOut(_) | Status::Disconnected(_)),
+                    |container| container.child(self.profile_picker(cx)),
+                ),
+        )
     }
 }
 
@@ -451,32 +470,24 @@ impl Render for Promptato {
             .flex()
             .flex_col()
             .track_focus(&self.focus)
-            .on_action(
-                cx.listener(|view, _: &search_view::OpenSearch, window, cx| {
-                    view.show_search(window, cx)
-                }),
-            )
+            .on_action(cx.listener(|view, _: &search_view::OpenSearch, window, cx| {
+                view.show_search(window, cx);
+            }))
             .on_action(cx.listener(|view, _: &search_view::NewChat, window, cx| {
-                view.shortcut_new_chat(window, cx)
+                view.shortcut_new_chat(window, cx);
             }))
             .on_action(
                 cx.listener(|view, _: &search_view::ToggleSidebar, _, cx| view.toggle_sidebar(cx)),
             )
-            .on_action(
-                cx.listener(|view, _: &search_view::OpenSettings, window, cx| {
-                    view.shortcut_settings(window, cx)
-                }),
-            )
-            .on_action(
-                cx.listener(|view, _: &search_view::CloseWindow, window, cx| {
-                    view.close(window, cx)
-                }),
-            )
-            .on_action(
-                cx.listener(|view, _: &search_view::FocusComposer, window, cx| {
-                    view.focus_composer(window, cx)
-                }),
-            )
+            .on_action(cx.listener(|view, _: &search_view::OpenSettings, window, cx| {
+                view.shortcut_settings(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &search_view::CloseWindow, window, cx| {
+                view.close(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &search_view::FocusComposer, window, cx| {
+                view.focus_composer(window, cx);
+            }))
             .on_action(cx.listener(|view, _: &search_view::StopTurn, _, cx| view.stop_turn(cx)))
             .on_action(
                 cx.listener(|view, _: &search_view::ToggleChanges, _, cx| view.toggle_changes(cx)),
@@ -505,49 +516,53 @@ impl Render for Promptato {
     }
 }
 
+#[expect(
+    clippy::excessive_nesting,
+    reason = "Existing callback and protocol branches stay together during lint adoption."
+)]
 fn main() {
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(|cx| {
-            gpui_kit::init(cx);
-            search_view::bind_keys(cx);
-            Theme::change(ThemeMode::Light, None, cx);
-            let load = cx
-                .background_executor()
-                .spawn(async { window_preferences::WindowPreferences::load() });
-            cx.spawn(async move |cx| {
-                let preferences = load.await;
-                cx.update(|cx| {
-                    let bounds = preferences.bounds(cx);
-                    let mut preferences = preferences;
-                    preferences.size = bounds.size;
-                    gpui_kit::open_window(
-                        WindowOptions {
-                            window_bounds: Some(WindowBounds::Windowed(bounds)),
-                            window_decorations: Some(WindowDecorations::Client),
-                            window_background: WindowBackgroundAppearance::Transparent,
-                            window_min_size: Some(window_preferences::MIN_SIZE),
-                            app_id: Some("com.github.jlerche.promptato".into()),
-                            ..Default::default()
-                        },
-                        cx,
-                        |window, cx| {
-                            window.set_window_title("Promptato");
-                            if preferences.maximized {
-                                // The window manager can maximize the window once its surface is mapped.
-                                window.on_next_frame(|window, _| {
-                                    if !window.is_maximized() {
-                                        window.zoom_window();
-                                    }
-                                });
-                            }
-                            cx.new(|cx| Promptato::new(window, preferences, cx))
-                        },
-                    )
-                    .expect("failed to open the Promptato window");
-                    cx.activate(true);
-                });
-            })
-            .detach();
-        });
+    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(|cx| {
+        gpui_kit::init(cx);
+        search_view::bind_keys(cx);
+        Theme::change(ThemeMode::Light, None, cx);
+        let load =
+            cx.background_executor().spawn(async { window_preferences::WindowPreferences::load() });
+        cx.spawn(async move |cx| {
+            let preferences = load.await;
+            cx.update(|cx| {
+                let bounds = preferences.bounds(cx);
+                let mut preferences = preferences;
+                preferences.size = bounds.size;
+                if let Err(error) = gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        window_decorations: Some(WindowDecorations::Client),
+                        window_background: WindowBackgroundAppearance::Transparent,
+                        window_min_size: Some(window_preferences::MIN_SIZE),
+                        app_id: Some("com.github.jlerche.promptato".into()),
+                        ..Default::default()
+                    },
+                    cx,
+                    |window, cx| {
+                        window.set_window_title("Promptato");
+                        if preferences.maximized {
+                            // The window manager can maximize the window once its surface is mapped.
+                            window.on_next_frame(|window, _| {
+                                if !window.is_maximized() {
+                                    window.zoom_window();
+                                }
+                            });
+                        }
+                        cx.new(|cx| Promptato::new(window, preferences, cx))
+                    },
+                ) {
+                    eprintln!("Could not open Promptato: {error:#}");
+                    cx.quit();
+                    return;
+                }
+                cx.activate(true);
+            });
+        })
+        .detach();
+    });
 }

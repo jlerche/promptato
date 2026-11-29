@@ -20,51 +20,40 @@ use crate::{
 gpui_kit::actions!(
     promptato,
     [
+        #[derive(Eq)]
         OpenSearch,
+        #[derive(Eq)]
         NewChat,
+        #[derive(Eq)]
         ToggleSidebar,
+        #[derive(Eq)]
         OpenSettings,
+        #[derive(Eq)]
         CloseWindow,
+        #[derive(Eq)]
         FocusComposer,
+        #[derive(Eq)]
         StopTurn,
+        #[derive(Eq)]
         ToggleChanges,
+        #[derive(Eq)]
         CloseSearch,
+        #[derive(Eq)]
         NextResult,
+        #[derive(Eq)]
         PreviousResult,
+        #[derive(Eq)]
         OpenResult,
     ]
 );
 
 pub fn bind_keys(cx: &mut App) {
-    let [
-        search,
-        new_chat,
-        sidebar,
-        settings,
-        close,
-        changes,
-        composer,
-    ] = if cfg!(target_os = "macos") {
-        [
-            "cmd-k",
-            "cmd-n",
-            "cmd-b",
-            "cmd-,",
-            "cmd-w",
-            "cmd-shift-d",
-            "cmd-l",
-        ]
-    } else {
-        [
-            "ctrl-k",
-            "ctrl-n",
-            "ctrl-b",
-            "ctrl-,",
-            "ctrl-w",
-            "ctrl-shift-d",
-            "ctrl-l",
-        ]
-    };
+    let [search, new_chat, sidebar, settings, close, changes, composer] =
+        if cfg!(target_os = "macos") {
+            ["cmd-k", "cmd-n", "cmd-b", "cmd-,", "cmd-w", "cmd-shift-d", "cmd-l"]
+        } else {
+            ["ctrl-k", "ctrl-n", "ctrl-b", "ctrl-,", "ctrl-w", "ctrl-shift-d", "ctrl-l"]
+        };
     cx.bind_keys([
         KeyBinding::new(search, OpenSearch, None),
         KeyBinding::new(new_chat, NewChat, None),
@@ -130,9 +119,7 @@ impl SearchView {
 
     fn results(&self) -> impl Iterator<Item = &Hit> {
         self.content.iter().chain(
-            self.titles
-                .iter()
-                .filter(|title| !self.content.iter().any(|hit| hit.id == title.id)),
+            self.titles.iter().filter(|title| !self.content.iter().any(|hit| hit.id == title.id)),
         )
     }
 }
@@ -165,6 +152,10 @@ impl Promptato {
         }
     }
 
+    #[expect(
+        clippy::excessive_nesting,
+        reason = "Existing callback and protocol branches stay together during lint adoption."
+    )]
     fn search_changed(&mut self, cx: &mut Context<Self>) {
         if !self.search.open {
             return;
@@ -172,7 +163,7 @@ impl Promptato {
         let search = &mut self.search;
         search.debounce = None;
         search.token += 1;
-        search.query = search.input.read(cx).value().trim().to_owned();
+        search.input.read(cx).value().trim().clone_into(&mut search.query);
         search.content.clear();
         search.titles.clear();
         search.selected = 0;
@@ -222,23 +213,14 @@ impl Promptato {
             return;
         }
         match response {
-            Response::Content {
-                token,
-                hits,
-                next_cursor,
-                append,
-                error,
-            } if self.search.token == token => {
+            Response::Content { token, hits, next_cursor, append, error }
+                if self.search.token == token =>
+            {
                 if !append {
                     self.search.content.clear();
                 }
                 for hit in hits {
-                    if !self
-                        .search
-                        .content
-                        .iter()
-                        .any(|existing| existing.id == hit.id)
-                    {
+                    if !self.search.content.iter().any(|existing| existing.id == hit.id) {
                         self.search.content.push(hit);
                     }
                 }
@@ -249,7 +231,7 @@ impl Promptato {
                 self.search.selected = self.search.selected.min(count.saturating_sub(1));
             }
             Response::Titles { token, hits } if self.search.token == token => {
-                self.search.titles = hits
+                self.search.titles = hits;
             }
             Response::Occurrence { token, item_id } if self.search.token == token => {
                 if let Some(hit) = self.search.pending.take() {
@@ -267,11 +249,7 @@ impl Promptato {
         if count == 0 {
             return;
         }
-        self.search.selected = self
-            .search
-            .selected
-            .saturating_add_signed(step)
-            .min(count - 1);
+        self.search.selected = self.search.selected.saturating_add_signed(step).min(count - 1);
         self.search.scroll.scroll_to_item(self.search.selected);
         cx.notify();
     }
@@ -308,7 +286,15 @@ impl Promptato {
         }
     }
 
-    pub fn search_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    #[expect(
+        clippy::option_if_let_else,
+        reason = "Explicit branches keep the existing state and UI choices readable."
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep the existing control flow together while adopting the lint policy."
+    )]
+    pub fn search_overlay(&self, cx: &Context<Self>) -> impl IntoElement {
         let mut hits = div()
             .id("chat-search-results")
             .flex_1()
@@ -319,10 +305,7 @@ impl Promptato {
             let selected = self.search.selected == index;
             let target = hit.clone();
             let project = hit.cwd.as_deref().map(|path| {
-                path.file_name()
-                    .unwrap_or(path.as_os_str())
-                    .to_string_lossy()
-                    .into_owned()
+                path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
             });
             hits = hits.child(
                 div()
@@ -356,7 +339,7 @@ impl Promptato {
                         row.child(div().text_sm().text_color(rgb(MUTED)).child(snippet))
                     })
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        view.choose_hit(target.clone(), window, cx)
+                        view.choose_hit(target.clone(), window, cx);
                     })),
             );
         }
@@ -375,7 +358,7 @@ impl Promptato {
             div()
                 .absolute()
                 .inset_0()
-                .bg(rgba(0x00000055))
+                .bg(rgba(0x00_00_00_55))
                 .occlude()
                 .flex()
                 .justify_center()
@@ -402,16 +385,16 @@ impl Promptato {
                         .bg(rgb(SURFACE))
                         .shadow_lg()
                         .on_action(cx.listener(|view, _: &CloseSearch, window, cx| {
-                            view.close_search(window, cx)
+                            view.close_search(window, cx);
                         }))
                         .on_action(cx.listener(|view, _: &NextResult, _, cx| {
-                            view.move_search_selection(1, cx)
+                            view.move_search_selection(1, cx);
                         }))
                         .on_action(cx.listener(|view, _: &PreviousResult, _, cx| {
-                            view.move_search_selection(-1, cx)
+                            view.move_search_selection(-1, cx);
                         }))
                         .on_action(cx.listener(|view, _: &OpenResult, window, cx| {
-                            view.open_selected_hit(window, cx)
+                            view.open_selected_hit(window, cx);
                         }))
                         .child(
                             div()
@@ -420,13 +403,11 @@ impl Promptato {
                                 .justify_between()
                                 .gap_2()
                                 .child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child("Search chats"),
+                                    div().font_weight(FontWeight::SEMIBOLD).child("Search chats"),
                                 )
                                 .child(button("close-chat-search", "Close", false).on_click(
                                     cx.listener(|view, _, window, cx| {
-                                        view.close_search(window, cx)
+                                        view.close_search(window, cx);
                                     }),
                                 )),
                         )
@@ -458,10 +439,7 @@ impl Promptato {
                         )
                         .when_some(status, |panel, status| {
                             panel.child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(MUTED))
-                                    .child(status.to_owned()),
+                                div().text_sm().text_color(rgb(MUTED)).child(status.to_owned()),
                             )
                         })
                         .child(hits)
@@ -470,7 +448,7 @@ impl Promptato {
                                 button("more-search-results", "More results", false)
                                     .disabled(self.search.loading)
                                     .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.request_search_page(Some(cursor.clone()), cx)
+                                        view.request_search_page(Some(cursor.clone()), cx);
                                     })),
                             )
                         }),
@@ -480,11 +458,7 @@ impl Promptato {
 }
 
 pub fn shortcut_settings() -> Div {
-    let primary = if cfg!(target_os = "macos") {
-        "⌘"
-    } else {
-        "Ctrl+"
-    };
+    let primary = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
     let shortcuts = [
         ("Search chats", format!("{primary}K")),
         ("New chat", format!("{primary}N")),
@@ -501,13 +475,8 @@ pub fn shortcut_settings() -> Div {
         ("Insert a line break", "Shift+Enter".into()),
     ];
     div().flex_1().min_h_0().child(
-        div()
-            .id("keyboard-shortcuts")
-            .size_full()
-            .overflow_y_scroll()
-            .px_6()
-            .py_4()
-            .children(shortcuts.into_iter().map(|(action, keys)| {
+        div().id("keyboard-shortcuts").size_full().overflow_y_scroll().px_6().py_4().children(
+            shortcuts.into_iter().map(|(action, keys)| {
                 div()
                     .flex()
                     .justify_between()
@@ -518,6 +487,7 @@ pub fn shortcut_settings() -> Div {
                     .text_sm()
                     .child(action)
                     .child(div().text_color(rgb(MUTED)).child(keys))
-            })),
+            }),
+        ),
     )
 }

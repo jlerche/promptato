@@ -13,6 +13,10 @@ pub struct Approval {
     pub proposal: Value,
 }
 
+#[expect(
+    clippy::similar_names,
+    reason = "Diff and path variable names follow the protocol and unified diff format."
+)]
 pub fn file_patches(item: &Value, root: Option<&Path>) -> Vec<DiffFile> {
     item["changes"]
         .as_array()
@@ -66,9 +70,7 @@ pub fn contains_changes(root: &Path, item: &Value) -> bool {
     item["changes"].as_array().is_some_and(|changes| {
         !changes.is_empty()
             && changes.iter().all(|change| {
-                change["path"]
-                    .as_str()
-                    .is_some_and(|path| contains_path(root, path))
+                change["path"].as_str().is_some_and(|path| contains_path(root, path))
                     && match change["kind"]
                         .get("move_path")
                         .or_else(|| change["kind"].get("movePath"))
@@ -93,9 +95,7 @@ fn contains_path(root: &Path, path: &str) -> bool {
     for ancestor in path.ancestors() {
         match ancestor.symlink_metadata() {
             Ok(_) => {
-                return ancestor
-                    .canonicalize()
-                    .is_ok_and(|target| target.starts_with(root));
+                return ancestor.canonicalize().is_ok_and(|target| target.starts_with(root));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return false,

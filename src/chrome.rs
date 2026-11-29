@@ -1,12 +1,12 @@
 use gpui_kit::{Div, Stateful, Window, div, prelude::*, px, rgb};
 
-pub const BACKGROUND: u32 = 0xf9f9f9;
-pub const SURFACE: u32 = 0xffffff;
-pub const BORDER: u32 = 0xe3e3e3;
-pub const TEXT: u32 = 0x242424;
-pub const MUTED: u32 = 0x5d5d5d;
-pub const ACCENT: u32 = 0x000000;
-pub const HOVER: u32 = 0xededed;
+pub const BACKGROUND: u32 = 0xf9_f9_f9;
+pub const SURFACE: u32 = 0xff_ff_ff;
+pub const BORDER: u32 = 0xe3_e3_e3;
+pub const TEXT: u32 = 0x24_24_24;
+pub const MUTED: u32 = 0x5d_5d_5d;
+pub const ACCENT: u32 = 0x00_00_00;
+pub const HOVER: u32 = 0xed_ed_ed;
 pub const TITLE_HEIGHT: f32 = 36.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -16,7 +16,7 @@ pub enum Menu {
 }
 
 impl Menu {
-    pub fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::File => "File",
             Self::Window => "Window",
@@ -32,7 +32,7 @@ pub enum WindowCommand {
 }
 
 impl WindowCommand {
-    pub fn label(self, maximized: bool) -> &'static str {
+    pub const fn label(self, maximized: bool) -> &'static str {
         match self {
             Self::Minimize => "Minimize",
             Self::Maximize if maximized => "Restore",
@@ -74,7 +74,7 @@ impl WindowCommand {
             .items_center()
             .justify_center()
             .hover(move |style| match self {
-                Self::Close => style.bg(rgb(0xad2843)).text_color(rgb(0xffffff)),
+                Self::Close => style.bg(rgb(0xad_28_43)).text_color(rgb(0xff_ff_ff)),
                 _ => style.bg(rgb(HOVER)),
             })
             .child(icon)

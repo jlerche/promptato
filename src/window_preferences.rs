@@ -1,18 +1,25 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::time::Duration;
+
+use async_channel::{Receiver, Sender};
+use futures_lite::future;
 
 use gpui_kit::{App, Bounds, Pixels, Size, px, size};
 use serde_json::{Value, json};
 
-pub const MIN_SIZE: Size<Pixels> = Size {
-    width: px(420.),
-    height: px(360.),
-};
+use crate::codex_profile::CodexProfile;
 
-#[derive(Clone, Copy)]
+pub const MIN_SIZE: Size<Pixels> = Size { width: px(420.), height: px(360.) };
+
+#[derive(Clone)]
 pub struct WindowPreferences {
     pub size: Size<Pixels>,
     pub maximized: bool,
+    pub codex_profile: CodexProfile,
+    pub model: Option<String>,
+    pub model_efforts: BTreeMap<String, String>,
 }
 
 impl Default for WindowPreferences {
@@ -20,11 +27,19 @@ impl Default for WindowPreferences {
         Self {
             size: size(px(960.), px(640.)),
             maximized: false,
+            codex_profile: CodexProfile::Normal,
+            model: None,
+            model_efforts: BTreeMap::new(),
         }
     }
 }
 
 impl WindowPreferences {
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "GPUI stores window dimensions as f32; the saved dimensions are range checked first."
+    )]
     pub fn load() -> Self {
         let Some(value) = path()
             .and_then(|path| fs::read(path).ok())
@@ -42,14 +57,20 @@ impl WindowPreferences {
         Self {
             size: size(px(width as f32), px(height as f32)),
             maximized: value["maximized"].as_bool().unwrap_or(false),
+            model: value["model"].as_str().map(str::to_owned),
+            model_efforts: serde_json::from_value(value["model_efforts"].clone())
+                .unwrap_or_default(),
+            codex_profile: if value["isolated_codex_profile"].as_bool().unwrap_or(false) {
+                CodexProfile::Isolated
+            } else {
+                CodexProfile::Normal
+            },
         }
     }
 
-    pub fn bounds(self, cx: &App) -> Bounds<Pixels> {
-        let mut size = size(
-            self.size.width.max(MIN_SIZE.width),
-            self.size.height.max(MIN_SIZE.height),
-        );
+    pub fn bounds(&self, cx: &App) -> Bounds<Pixels> {
+        let mut size =
+            size(self.size.width.max(MIN_SIZE.width), self.size.height.max(MIN_SIZE.height));
         if let Some(display) = cx.primary_display() {
             let display = display.bounds().size;
             size.width = size.width.min(display.width);
@@ -58,7 +79,7 @@ impl WindowPreferences {
         Bounds::centered(None, size, cx)
     }
 
-    pub fn save(self) -> anyhow::Result<()> {
+    fn save(self) -> anyhow::Result<()> {
         let Some(path) = path() else {
             return Ok(());
         };
@@ -70,6 +91,9 @@ impl WindowPreferences {
             "width": self.size.width.to_f64(),
             "height": self.size.height.to_f64(),
             "maximized": self.maximized,
+            "model": self.model,
+            "model_efforts": self.model_efforts,
+            "isolated_codex_profile": self.codex_profile == CodexProfile::Isolated,
         });
         fs::write(&temporary, serde_json::to_vec_pretty(&data)?)?;
         fs::rename(temporary, path)?;
@@ -79,4 +103,41 @@ impl WindowPreferences {
 
 fn path() -> Option<PathBuf> {
     Some(dirs::config_dir()?.join("promptato").join("window.json"))
+}
+
+pub enum SaveWindow {
+    Changed(WindowPreferences),
+    Close(WindowPreferences, Sender<()>),
+}
+
+pub async fn save_changes(changes: Receiver<SaveWindow>) {
+    while let Ok(mut change) = changes.recv().await {
+        loop {
+            match change {
+                SaveWindow::Close(preferences, saved) => {
+                    save_and_report(preferences);
+                    let _ = saved.try_send(());
+                    return;
+                }
+                SaveWindow::Changed(preferences) => {
+                    let next = future::race(async { changes.recv().await.ok() }, async {
+                        async_io::Timer::after(Duration::from_millis(200)).await;
+                        None
+                    })
+                    .await;
+                    let Some(next) = next else {
+                        save_and_report(preferences);
+                        break;
+                    };
+                    change = next;
+                }
+            }
+        }
+    }
+}
+
+fn save_and_report(preferences: WindowPreferences) {
+    if let Err(error) = preferences.save() {
+        eprintln!("Could not save Promptato window preferences: {error:#}");
+    }
 }

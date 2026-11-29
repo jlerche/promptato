@@ -3,17 +3,8 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 pub enum Request {
-    Results {
-        token: u64,
-        query: String,
-        cursor: Option<String>,
-        archived: bool,
-    },
-    Occurrence {
-        token: u64,
-        thread: String,
-        query: String,
-    },
+    Results { token: u64, query: String, cursor: Option<String>, archived: bool },
+    Occurrence { token: u64, thread: String, query: String },
     Cancel,
 }
 
