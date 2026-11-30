@@ -8,6 +8,8 @@ Promptato is a desktop frontend for Codex built with GPUI.
 - Answer every server request exactly once, including approval requests, user questions, and dynamic tool calls. Preserve the request ID and send a protocol-appropriate response on every terminal path, including errors, cancellation, and dismissal, so no turn hangs waiting for a reply.
 - Coalesce streaming deltas in the backend and publish at most one combined update per frame, preserving delta order. Apply each update to the unfinished transcript block. Keep completed blocks stable so streaming does not rerender them. Flush pending deltas before finalizing the block.
 
+- Prefer existing GPUI Kit components, icons, and interaction primitives when they fit. Use custom elements for Promptato-specific layout and behavior.
+
 ## Rust quality rules
 
 - Run `./scripts/check.sh` before committing. CI runs the same gate.

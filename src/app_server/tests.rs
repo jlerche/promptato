@@ -243,3 +243,39 @@ fn replies_to_server_request_while_login_is_pending() {
         assert_eq!(messages[2]["method"], "account/read");
     });
 }
+
+#[test]
+fn steering_replies_only_match_the_outstanding_request() -> Result<()> {
+    let (updates, events) = async_channel::unbounded();
+    let mut rpc = Rpc::new(Vec::new());
+    rpc.steer = Some((42, Instant::now() + RPC_TIMEOUT));
+    assert!(!rpc.handle_steer(&updates, &json!({"id": 41, "result": {}}))?);
+    assert!(!rpc.handle_steer(&updates, &json!({"id": 42, "method": "item/tool/call"}))?);
+    assert!(events.is_empty());
+
+    let rejected = json!({"id": 42, "error": {"message": "Turn already ended"}});
+    assert!(rpc.handle_steer(&updates, &rejected)?);
+    assert!(
+        matches!(events.try_recv()?, Update::Steered(Err(error)) if error == "Turn already ended")
+    );
+    assert!(!rpc.handle_steer(&updates, &rejected)?);
+
+    rpc.steer = Some((43, Instant::now() + RPC_TIMEOUT));
+    assert!(rpc.handle_steer(&updates, &json!({"id": 43, "result": {"turnId": "turn"}}))?);
+    assert!(matches!(events.try_recv()?, Update::Steered(Ok(()))));
+    Ok(())
+}
+
+#[test]
+fn chat_history_preserves_model_and_effort_when_codex_provides_them() -> anyhow::Result<()> {
+    let chat = super::read_conversation(&json!({
+        "thread": {"turns": [], "model": "saved-model", "reasoningEffort": "high"}
+    }))?;
+    assert_eq!(chat.model.model.as_deref(), Some("saved-model"));
+    assert_eq!(chat.model.effort.as_deref(), Some("high"));
+
+    let older = super::read_conversation(&json!({"thread": {"turns": []}}))?;
+    assert_eq!(older.model.model, None);
+    assert_eq!(older.model.effort, None);
+    Ok(())
+}

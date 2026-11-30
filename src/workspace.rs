@@ -1,41 +1,52 @@
-// promptato: max-lines=1629 -- the existing workspace state and GPUI event handlers are kept together
+use gpui_kit::assets::IconName;
+// promptato: max-lines=1557 -- the existing workspace state and GPUI event handlers are kept together
+mod connector_settings;
+mod follow_up;
+mod message_actions;
 mod model_picker;
 mod settings;
 mod sidebar;
+mod transcript;
+
+use transcript::transcript_scroll;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::component::{
-    Disableable,
+    Disableable, Sizable, Size,
+    button::ButtonVariants,
     diff::{Diff, DiffFile, DiffState},
     input::{Input, Textarea},
     menu::{DropdownMenu, PopupMenuItem},
+    sidebar::SidebarToggleButton,
 };
 use gpui_kit::{
-    AnyElement, Context, Div, Entity, FontWeight, PathPromptOptions, Pixels, ScrollHandle,
+    AnyElement, Context, Div, Entity, FollowMode, FontWeight, ListState, PathPromptOptions, Pixels,
     SharedString, Stateful, Window, canvas as paint_canvas, div, prelude::*, px, rgb,
 };
 
 use crate::{
     Promptato,
     app_server::{
-        Action, ChatMessage, ChatSummary, Connector, Draft, GoalEdit, McpServer, Model,
+        Action, CODEX_PROVIDER, ChatMessage, ChatSummary, Draft, GoalEdit, McpServer, Model,
         Permissions, Status, StreamChange, Update,
     },
     button,
-    chrome::{BORDER, HOVER, MUTED, SURFACE, TEXT},
+    chat_provider::ChatProvider,
+    chrome::{BORDER, HOVER, MUTED, SURFACE, TEXT, icon_button},
     codex_projects::{ChatScope, CodexProject},
 };
 
 enum Page {
     Home,
     Chat {
+        provider: ChatProvider,
         id: Option<String>,
         title: String,
         cwd: Option<PathBuf>,
-        messages: Load<Vec<Entity<CompletedMessage>>>,
+        messages: Load<CompletedMessages>,
     },
     Settings(SettingsTab),
 }
@@ -79,6 +90,7 @@ pub struct Workspace {
     project: Option<PathBuf>,
     project_notice: Option<String>,
     project_editing: bool,
+    project_editor: Option<sidebar::ProjectEditor>,
     page: Page,
     project_chats: HashMap<ChatScope, Load<Vec<ChatSummary>>>,
     recent_chats: Load<Vec<ChatSummary>>,
@@ -87,12 +99,13 @@ pub struct Workspace {
     live: Option<Entity<LiveReply>>,
     stopping: bool,
     notice: Option<String>,
-    scroll: ScrollHandle,
+    scroll: ListState,
+    chat_model: Option<crate::app_server::ChatModel>,
     jump: Option<TranscriptJump>,
     permissions: Permissions,
     confirm_full_access: bool,
     models: Load<Vec<Model>>,
-    connectors: Option<Load<Vec<Connector>>>,
+    connections: connector_settings::ConnectionPanel,
     mcp_servers: Option<Load<Vec<McpServer>>>,
     browser_control: (bool, Option<String>),
     attachments: Vec<PathBuf>,
@@ -102,6 +115,7 @@ pub struct Workspace {
     goal_editor_open: bool,
     goal_waiting: bool,
     pending_message: Option<String>,
+    follow_up: Option<follow_up::FollowUp>,
     approvals: Vec<ApprovalCard>,
     diff: Option<Entity<DiffState>>,
     diff_open: bool,
@@ -117,6 +131,7 @@ impl Default for Workspace {
             project: None,
             project_notice: None,
             project_editing: false,
+            project_editor: None,
             page: Page::Home,
             project_chats: HashMap::new(),
             recent_chats: Load::Loading,
@@ -125,12 +140,13 @@ impl Default for Workspace {
             live: None,
             stopping: false,
             notice: None,
-            scroll: ScrollHandle::new(),
+            scroll: transcript_scroll(),
+            chat_model: None,
             jump: None,
             permissions: Permissions::FullAccess,
             confirm_full_access: false,
             models: Load::Loading,
-            connectors: None,
+            connections: connector_settings::ConnectionPanel::default(),
             mcp_servers: None,
             browser_control: (true, None),
             attachments: Vec::new(),
@@ -140,6 +156,7 @@ impl Default for Workspace {
             goal_editor_open: false,
             goal_waiting: false,
             pending_message: None,
+            follow_up: None,
             approvals: Vec::new(),
             diff: None,
             diff_open: false,
@@ -179,7 +196,7 @@ impl Promptato {
                 self.code_copied = false;
             }
             Update::Models(result) => self.workspace.models = result.into(),
-            Update::Connectors(result) => self.workspace.connectors = Some(result.into()),
+            Update::Connection(event) => self.apply_connection_event(event, cx),
             Update::McpServers(result) => self.workspace.mcp_servers = Some(result.into()),
             Update::Goal { thread, objective } => {
                 if matches!(&self.workspace.page, Page::Chat { id, .. } if id.as_deref() == Some(&thread))
@@ -195,20 +212,8 @@ impl Promptato {
                     self.workspace.notice = Some(message);
                 }
             }
-            Update::TurnAccepted => {
-                if let Some(text) = self.workspace.pending_message.take()
-                    && let Page::Chat { messages: Load::Ready(messages), .. } =
-                        &mut self.workspace.page
-                {
-                    messages.push(cx.new(|_| {
-                        CompletedMessage::new(ChatMessage { item_id: None, from_user: true, text })
-                    }));
-                    self.workspace.scroll.scroll_to_bottom();
-                }
-                self.workspace.attachments.clear();
-                self.workspace.goal_edit = GoalEdit::Keep;
-                self.composer.update(cx, |input, cx| input.set_value("", window, cx));
-            }
+            Update::TurnAccepted => self.turn_accepted(window, cx),
+            Update::Steered(result) => self.follow_up_steered(result, cx),
             Update::Chats { scope, result } => {
                 if scope == ChatScope::All {
                     self.workspace.recent_chats = result.into();
@@ -248,7 +253,11 @@ impl Promptato {
                 match result {
                     Ok(projects) => {
                         self.workspace.projects = projects;
-                        self.select_project(None, window, cx);
+                        if let ChatScope::Folder(path) = self.chat_scope()
+                            && !self.workspace.projects.contains(&path)
+                        {
+                            self.select_project(None, window, cx);
+                        }
                     }
                     Err(error) => self.workspace.project_notice = Some(format!("{error:#}")),
                 }
@@ -259,13 +268,17 @@ impl Promptato {
                 {
                     match result {
                         Ok(conversation) => {
-                            *messages = Load::Ready(
+                            let owner = cx.weak_entity();
+                            self.workspace.chat_model = Some(conversation.model);
+                            *messages = Load::Ready(Rc::new(
                                 conversation
                                     .messages
                                     .into_iter()
-                                    .map(|message| cx.new(|_| CompletedMessage::new(message)))
+                                    .map(|message| {
+                                        cx.new(|_| CompletedMessage::new(message, owner.clone()))
+                                    })
                                     .collect(),
-                            );
+                            ));
                             self.set_diff(conversation.patches, cx);
                         }
                         Err(error) => *messages = Load::Failed(error.to_string()),
@@ -288,7 +301,8 @@ impl Promptato {
                     })
                     .collect();
                 if !self.workspace.approvals.is_empty() {
-                    self.workspace.scroll.scroll_to_bottom();
+                    self.workspace.scroll.set_follow_mode(FollowMode::Tail);
+                    self.workspace.scroll.scroll_to_end();
                 }
             }
             Update::ThreadReady(id) => {
@@ -314,6 +328,8 @@ impl Promptato {
                 return;
             }
             Update::TurnEnded { tail, notice } => {
+                let send_follow_up = notice.is_none() && !self.workspace.stopping;
+                self.follow_up_turn_ended();
                 self.workspace.pending_message = None;
                 self.apply_stream(tail, cx);
                 self.finish_reply(None, cx);
@@ -323,6 +339,9 @@ impl Promptato {
                 self.workspace.approvals.clear();
                 self.load_recent_chats();
                 self.load_chats();
+                if send_follow_up {
+                    self.send_automatic_follow_up(cx);
+                }
             }
             Update::StopFailed => {
                 self.workspace.stopping = false;
@@ -347,8 +366,7 @@ impl Promptato {
     fn plus_menu(&self, disabled: bool, cx: &Context<Self>) -> impl IntoElement {
         let view = cx.weak_entity();
         let has_goal = self.effective_goal().is_some();
-        button("composer-add", "+", false)
-            .accessibility_label("Add to message")
+        icon_button("composer-add", IconName::Plus, "Add to message")
             .disabled(disabled)
             .dropdown_menu(move |menu, _, _| {
                 let attach = view.clone();
@@ -579,7 +597,10 @@ impl Promptato {
 
         div().flex().items_center().child(
             button("chat-permissions", label, false)
-                .w(px(142.))
+                .ghost()
+                .compact()
+                .with_size(Size::Small)
+                .icon(IconName::Shield)
                 .disabled(disabled)
                 .dropdown_caret(true)
                 .dropdown_menu(move |menu, _, _| {
@@ -660,11 +681,9 @@ impl Promptato {
                 }))))
     }
 
-    #[expect(
-        clippy::unused_self,
-        reason = "Keep the existing workspace view method grouped with the other view builders."
-    )]
-    fn approval_card(&self, card: &ApprovalCard, cx: &Context<Self>) -> Div {
+    fn approval_card(card: &ApprovalCard, owner: &gpui_kit::WeakEntity<Self>) -> Div {
+        let approve_owner = owner.clone();
+        let deny_owner = owner.clone();
         let approve = card.id.clone();
         let deny = card.id.clone();
         div()
@@ -693,12 +712,18 @@ impl Promptato {
                 div()
                     .flex()
                     .gap_2()
-                    .child(button("approve-file-edit", "Approve once", true).on_click(cx.listener(
-                        move |view, _, _, cx| view.decide_approval(approve.clone(), true, cx),
-                    )))
-                    .child(button("deny-file-edit", "Decline", false).on_click(cx.listener(
-                        move |view, _, _, cx| view.decide_approval(deny.clone(), false, cx),
-                    ))),
+                    .child(button("approve-file-edit", "Approve once", true).on_click(
+                        move |_, _, cx| {
+                            let _ = approve_owner.update(cx, |view, cx| {
+                                view.decide_approval(approve.clone(), true, cx);
+                            });
+                        },
+                    ))
+                    .child(button("deny-file-edit", "Decline", false).on_click(move |_, _, cx| {
+                        let _ = deny_owner.update(cx, |view, cx| {
+                            view.decide_approval(deny.clone(), false, cx);
+                        });
+                    })),
             )
     }
 
@@ -722,10 +747,6 @@ impl Promptato {
     fn apply_stream(&mut self, changes: Vec<StreamChange>, cx: &mut Context<Self>) {
         if self.workspace.live.is_none() {
             return;
-        }
-        let scroll = &self.workspace.scroll;
-        if scroll.offset().y + scroll.max_offset().y >= -px(24.) {
-            scroll.scroll_to_bottom();
         }
         for change in changes {
             match change {
@@ -752,16 +773,23 @@ impl Promptato {
         {
             let text = text.unwrap_or_else(|| live.read(cx).text.clone());
             if !text.is_empty() {
-                messages.push(cx.new(|_| {
-                    CompletedMessage::new(ChatMessage { item_id: None, from_user: false, text })
+                let owner = cx.weak_entity();
+                Rc::make_mut(messages).push(cx.new(|_| {
+                    CompletedMessage::new(
+                        ChatMessage { item_id: None, from_user: false, text },
+                        owner.clone(),
+                    )
                 }));
             }
         }
     }
 
-    pub fn submit_prompt(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn submit_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace.live.is_some() {
+            self.queue_follow_up(window, cx);
+            return;
+        }
         if !matches!(self.status, Status::SignedIn { .. })
-            || self.workspace.live.is_some()
             || self.workspace.project_editing
             || self.workspace.confirm_full_access
             || self.workspace.attachment_picker
@@ -804,11 +832,8 @@ impl Promptato {
             draft: Draft {
                 text: text.into(),
                 attachments: self.workspace.attachments.clone(),
-                model: self.selected_model().map(|model| model.id.clone()),
-                effort: self
-                    .selected_model()
-                    .and_then(|model| self.saved_effort(model))
-                    .map(str::to_owned),
+                model: self.request_model().map(str::to_owned),
+                effort: self.current_effort().map(str::to_owned),
                 goal: goal.map(str::to_owned),
                 goal_edit: self.workspace.goal_edit.clone(),
                 project_id: self.workspace.selected_codex_project.clone(),
@@ -820,17 +845,23 @@ impl Promptato {
         }
         if matches!(self.workspace.page, Page::Home) {
             self.workspace.page = Page::Chat {
+                provider: CODEX_PROVIDER,
                 id: None,
                 cwd,
                 title: title.chars().take(64).collect(),
-                messages: Load::Ready(Vec::new()),
+                messages: Load::Ready(Rc::default()),
             };
         }
+        self.start_turn_preview(visible, cx);
+    }
+
+    fn start_turn_preview(&mut self, visible: String, cx: &mut Context<Self>) {
         self.workspace.pending_message = Some(visible);
         self.workspace.notice = None;
         self.workspace.diff = None;
         self.workspace.live = Some(cx.new(|_| LiveReply { text: String::new() }));
-        self.workspace.scroll.scroll_to_bottom();
+        self.workspace.scroll.set_follow_mode(FollowMode::Tail);
+        self.workspace.scroll.scroll_to_end();
         cx.notify();
     }
 
@@ -901,29 +932,14 @@ impl Promptato {
         .detach();
     }
 
-    fn remove_project(&mut self, cx: &mut Context<Self>) {
-        if self.workspace.live.is_some()
-            || self.workspace.project_editing
-            || self.workspace.attachment_picker
-        {
-            return;
-        }
-        if let Some(path) = self.workspace.project.clone() {
-            self.workspace.project_notice = None;
-            if self.queue(Action::RemoveProject(path)) {
-                self.workspace.project_editing = true;
-            } else {
-                self.workspace.project_notice =
-                    Some("Could not remove the project. Try again.".into());
-            }
-            cx.notify();
-        }
-    }
-
     fn new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.workspace.live.is_none() && !self.workspace.attachment_picker {
             self.reset_draft_extras();
+            self.workspace.follow_up = None;
             self.workspace.page = Page::Home;
+            self.remember_chat_model_for_new_chats();
+            self.workspace.chat_model = None;
+            self.workspace.scroll = transcript_scroll();
             self.workspace.jump = None;
             self.workspace.notice = None;
             self.workspace.permissions = Permissions::FullAccess;
@@ -944,16 +960,19 @@ impl Promptato {
             && !self.workspace.attachment_picker
             && !self.workspace.goal_editor_open
             && !self.workspace.goal_waiting;
-        let disabled = running || !ready;
+        let input_disabled = !ready || (running && self.workspace.pending_message.is_some());
+        let options_disabled = running || !ready;
         let has_input = !self.composer.read(cx).value().trim().is_empty()
             || !self.workspace.attachments.is_empty()
             || self.effective_goal().is_some();
         let action = if running {
-            button("stop-turn", if self.workspace.stopping { "Stopping…" } else { "Stop" }, false)
+            icon_button("stop-turn", IconName::Square, "Stop turn")
+                .secondary()
                 .disabled(self.workspace.stopping)
                 .on_click(cx.listener(|view, _, _, cx| view.stop_turn(cx)))
         } else {
-            button("send-prompt", "Send", true)
+            icon_button("send-prompt", IconName::ArrowUp, "Send message")
+                .primary()
                 .disabled(!ready || !has_input)
                 .on_click(cx.listener(|view, _, window, cx| view.submit_prompt(window, cx)))
         };
@@ -969,27 +988,27 @@ impl Promptato {
                 composer
                     .child(div().text_sm().text_color(rgb(MUTED)).child(format!("Goal: {goal}")))
             })
-            .child(self.permissions(running, cx))
             .when(self.workspace.confirm_full_access, |composer| {
                 composer.child(self.full_access_confirmation(cx))
             })
             .when_some(self.workspace.notice.clone(), |composer, notice| {
                 composer.child(div().text_sm().text_color(rgb(MUTED)).child(notice))
             })
+            .children(self.queued_follow_up(cx))
             .child(
                 div()
                     .w_full()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .p_2()
+                    .p_3()
                     .rounded_lg()
                     .border_1()
                     .border_color(rgb(BORDER))
                     .when(!self.workspace.attachments.is_empty(), |frame| {
                         frame.child(self.attachment_chips(cx))
                     })
-                    .child(Textarea::new(&self.composer).appearance(false).disabled(disabled))
+                    .child(Textarea::new(&self.composer).appearance(false).disabled(input_disabled))
                     .child(
                         div()
                             .flex()
@@ -997,19 +1016,23 @@ impl Promptato {
                             .flex_wrap()
                             .gap_2()
                             .justify_between()
-                            .child(self.plus_menu(disabled, cx))
+                            .child(self.plus_menu(options_disabled, cx))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .flex_wrap()
                                     .gap_2()
-                                    .child(self.model_picker(disabled, cx))
-                                    .children(self.effort_picker(disabled, cx))
+                                    .child(self.model_picker(options_disabled, cx))
+                                    .child(self.effort_picker(options_disabled, cx))
+                                    .when(running, |controls| {
+                                        controls.child(self.queue_action(input_disabled, cx))
+                                    })
                                     .child(action),
                             ),
                     ),
             )
+            .child(self.permissions(running, cx))
     }
 
     fn chat_scope(&self) -> ChatScope {
@@ -1058,17 +1081,25 @@ impl Promptato {
         }
     }
 
-    fn open_chat(&mut self, id: String, title: String, cwd: Option<PathBuf>) {
+    fn open_chat(
+        &mut self,
+        provider: ChatProvider,
+        id: String,
+        title: String,
+        cwd: Option<PathBuf>,
+    ) {
         if self.workspace.live.is_some() || self.workspace.attachment_picker {
             return;
         }
         self.reset_draft_extras();
+        self.workspace.follow_up = None;
         self.workspace.notice = None;
         self.workspace.permissions = Permissions::FullAccess;
         self.workspace.confirm_full_access = false;
         self.workspace.diff = None;
         self.workspace.diff_open = false;
-        self.workspace.scroll = ScrollHandle::new();
+        self.workspace.scroll = transcript_scroll();
+        self.workspace.chat_model = Some(crate::app_server::ChatModel::default());
         self.workspace.jump = None;
         let messages = if self.queue(Action::ReadChat(id.clone())) {
             self.workspace.goal_waiting = self.queue(Action::ReadGoal(id.clone()));
@@ -1076,7 +1107,7 @@ impl Promptato {
         } else {
             Load::Failed("Could not request this chat.".into())
         };
-        self.workspace.page = Page::Chat { id: Some(id), cwd, title, messages };
+        self.workspace.page = Page::Chat { provider, id: Some(id), cwd, title, messages };
     }
 
     pub const fn can_open_search_hit(&self) -> bool {
@@ -1098,7 +1129,7 @@ impl Promptato {
             return;
         }
         self.composer.update(cx, |input, cx| input.set_value("", window, cx));
-        self.open_chat(hit.id, hit.title, hit.cwd);
+        self.open_chat(hit.provider, hit.id, hit.title, hit.cwd);
         self.workspace.jump = item_id.map(|id| TranscriptJump { id, scrolled: Rc::default() });
         window.focus(&self.focus, cx);
         cx.notify();
@@ -1156,57 +1187,63 @@ impl Promptato {
         }
     }
 
-    pub fn sidebar_toggle(&self, cx: &Context<Self>) -> Stateful<Div> {
-        div()
-            .id("toggle-sidebar")
-            .flex()
-            .items_center()
-            .justify_center()
-            .h(px(28.))
-            .w(px(32.))
-            .ml_2()
-            .rounded_md()
-            .cursor_pointer()
-            .hover(|style| style.bg(rgb(HOVER)))
-            .child(
-                div()
-                    .flex()
-                    .w(px(14.))
-                    .h(px(12.))
-                    .border_1()
-                    .border_color(rgb(MUTED))
-                    .rounded_sm()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .w(px(4.))
-                            .h_full()
-                            .border_r_1()
-                            .border_color(rgb(MUTED))
-                            .when(self.workspace.sidebar, |rail| rail.bg(rgb(BORDER))),
-                    ),
-            )
+    pub fn sidebar_toggle(&self, cx: &Context<Self>) -> SidebarToggleButton {
+        SidebarToggleButton::new()
+            .collapsed(!self.workspace.sidebar)
+            .accessibility_label("Toggle sidebar")
             .on_click(cx.listener(|view, _, _, cx| view.toggle_sidebar(cx)))
     }
 
-    pub fn workspace(&self, email: &str, plan: &str, window: &Window, cx: &Context<Self>) -> Div {
+    pub fn workspace(
+        &self,
+        email: &str,
+        plan: &str,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let panel_open =
             self.workspace.diff_open && matches!(self.workspace.page, Page::Chat { .. });
         let show_sidebar =
             self.workspace.sidebar && (!panel_open || window.viewport_size().width >= px(820.));
+        let width = self.sidebar_width(window);
         div()
+            .id("workspace-layout")
             .size_full()
             .min_w_0()
             .flex()
-            .when(show_sidebar, |layout| layout.child(self.sidebar(cx)))
+            .when(show_sidebar, |layout| {
+                layout.child(self.sidebar(width, cx)).on_drag_move(cx.listener(
+                    |view, event: &gpui_kit::DragMoveEvent<sidebar::SidebarDrag>, window, cx| {
+                        let width = event.event.position.x - event.bounds.origin.x;
+                        view.window_preferences.sidebar_width =
+                            width.clamp(px(150.), Self::max_sidebar_width(window));
+                        view.save_preferences();
+                        cx.notify();
+                    },
+                ))
+            })
             .child(match &self.workspace.page {
                 Page::Home => self.home(cx),
-                Page::Chat { id, title, cwd, messages } => {
-                    self.conversation(id.as_deref(), title, cwd.as_deref(), messages, window, cx)
-                }
+                Page::Chat { provider, id, title, cwd, messages } => self.conversation(
+                    *provider,
+                    id.as_deref(),
+                    title,
+                    cwd.as_deref(),
+                    messages,
+                    window,
+                    cx,
+                ),
                 Page::Settings(tab) => self.settings(*tab, email, plan, cx),
             })
             .when(panel_open, |layout| layout.child(self.diff_panel(window, cx)))
+    }
+
+    fn max_sidebar_width(window: &Window) -> Pixels {
+        (window.viewport_size().width - px(245.)).clamp(px(150.), px(440.))
+    }
+
+    fn sidebar_width(&self, window: &Window) -> Pixels {
+        self.window_preferences.sidebar_width.min(Self::max_sidebar_width(window))
     }
 
     fn home(&self, cx: &Context<Self>) -> Div {
@@ -1220,6 +1257,7 @@ impl Promptato {
                 || project.map_or("What are we working on?", project_name),
                 |project| project.name.as_str(),
             );
+        let title = self.project_display_name(&self.chat_scope().sidebar_key(), title);
         canvas()
             .items_center()
             .justify_center()
@@ -1270,12 +1308,12 @@ impl Promptato {
                     .border_b_1()
                     .border_color(rgb(BORDER))
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Turn changes"))
-                    .child(button("close-diff", "Close", false).on_click(cx.listener(
-                        |view, _, _, cx| {
+                    .child(icon_button("close-diff", IconName::X, "Close changes panel").on_click(
+                        cx.listener(|view, _, _, cx| {
                             view.workspace.diff_open = false;
                             cx.notify();
-                        },
-                    ))),
+                        }),
+                    )),
             )
             .child(div().flex_1().min_h_0().min_w_0().overflow_hidden().map(|body| {
                 if let Some(diff) = &self.workspace.diff {
@@ -1287,95 +1325,20 @@ impl Promptato {
     }
 
     #[expect(
-        clippy::excessive_nesting,
-        reason = "Existing callback and protocol branches stay together during lint adoption."
-    )]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Keep the existing control flow together while adopting the lint policy."
-    )]
-    #[expect(
         clippy::too_many_arguments,
         reason = "The transcript view receives separate state, layout, and UI context."
     )]
     fn conversation(
         &self,
+        provider: ChatProvider,
         id: Option<&str>,
         title: &str,
         cwd: Option<&Path>,
-        messages: &Load<Vec<Entity<CompletedMessage>>>,
+        messages: &Load<CompletedMessages>,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        let mut body = div().w_full().max_w(px(680.)).flex().flex_col().gap_5();
-        body = match messages {
-            Load::Loading => body.child("Loading chat…"),
-            Load::Ready(messages) if messages.is_empty() => {
-                body.child("This chat has no text messages.")
-            }
-            Load::Ready(messages) => {
-                let layout = (
-                    window.viewport_size().width,
-                    self.workspace.sidebar,
-                    self.workspace.diff_open,
-                );
-                let target = self.workspace.jump.as_ref().and_then(|jump| {
-                    messages
-                        .iter()
-                        .position(|message| message.read(cx).item_id.as_ref() == Some(&jump.id))
-                });
-                let mut body =
-                    body.children(messages.iter().enumerate().map(|(index, message)| {
-                        let block = CompletedMessage::element(message, layout, cx);
-                        if target == Some(index) {
-                            div().rounded_md().bg(rgb(HOVER)).child(block).into_any_element()
-                        } else {
-                            block
-                        }
-                    }));
-                if let Some(jump) = &self.workspace.jump
-                    && let Some(target) = target
-                    && !jump.scrolled.get()
-                {
-                    let scroll = self.workspace.scroll.clone();
-                    let scrolled = jump.scrolled.clone();
-                    body = body.on_children_prepainted(move |bounds, window, _| {
-                        if let Some(selected) = bounds.get(target)
-                            && !scrolled.replace(true)
-                        {
-                            let distance = selected.top() - bounds[0].top();
-                            scroll.set_offset(gpui_kit::point(px(0.), -distance));
-                            window.on_next_frame(|window, _| window.refresh());
-                        }
-                    });
-                }
-                body
-            }
-            Load::Failed(error) => {
-                let id = id.map(str::to_owned);
-                let title = title.to_owned();
-                let cwd = cwd.map(Path::to_owned);
-                body.items_start().child(error.clone()).child(
-                    button("retry-chat", "Retry", false).on_click(cx.listener(
-                        move |view, _, _, cx| {
-                            if let Some(id) = &id {
-                                view.open_chat(id.clone(), title.clone(), cwd.clone());
-                                cx.notify();
-                            }
-                        },
-                    )),
-                )
-            }
-        };
-
-        if let Some(live) = &self.workspace.live {
-            body = body.child(live.clone());
-        }
-        body = body.children(self.workspace.approvals.iter().map(|card| {
-            div()
-                .id(SharedString::from(format!("approval-{}", card.id)))
-                .child(self.approval_card(card, cx))
-        }));
+        let transcript = self.transcript(provider, id, title, cwd, messages, window, cx);
         canvas()
             .child(
                 div()
@@ -1391,9 +1354,18 @@ impl Promptato {
                     .items_center()
                     .justify_between()
                     .gap_3()
-                    .child(div().min_w_0().truncate().child(title.to_owned()))
                     .child(
-                        button("toggle-diff", "Changes", false)
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().min_w_0().truncate().child(title.to_owned()))
+                            .child(provider.tag()),
+                    )
+                    .child(
+                        icon_button("toggle-diff", IconName::PanelsTopLeft, "Toggle changes panel")
                             .on_click(cx.listener(|view, _, _, cx| view.toggle_changes(cx))),
                     )
                     .when(!self.workspace.sidebar && self.workspace.live.is_none(), |header| {
@@ -1404,17 +1376,7 @@ impl Promptato {
                         )
                     }),
             )
-            .child(
-                div()
-                    .id(SharedString::from(format!("transcript-{}", id.unwrap_or("draft"))))
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.workspace.scroll)
-                    .px_6()
-                    .py_5()
-                    .child(div().w_full().flex().justify_center().child(body)),
-            )
+            .child(transcript)
             .child(
                 div()
                     .flex_none()
@@ -1428,6 +1390,7 @@ impl Promptato {
     }
 }
 
+#[derive(Clone)]
 struct ApprovalCard {
     id: serde_json::Value,
     reason: Option<String>,
@@ -1435,7 +1398,7 @@ struct ApprovalCard {
     diff: Option<Entity<DiffState>>,
 }
 
-type MessageLayout = (Pixels, bool, bool);
+type MessageLayout = (Pixels, Pixels, bool);
 type MessageMeasurement = (MessageLayout, Pixels);
 
 struct TranscriptJump {
@@ -1443,7 +1406,10 @@ struct TranscriptJump {
     scrolled: Rc<Cell<bool>>,
 }
 
+type CompletedMessages = Rc<Vec<Entity<CompletedMessage>>>;
+
 struct CompletedMessage {
+    owner: gpui_kit::WeakEntity<Promptato>,
     item_id: Option<String>,
     from_user: bool,
     text: SharedString,
@@ -1452,21 +1418,18 @@ struct CompletedMessage {
 }
 
 impl CompletedMessage {
-    fn new(message: ChatMessage) -> Self {
+    fn new(message: ChatMessage, owner: gpui_kit::WeakEntity<Promptato>) -> Self {
         Self {
+            owner,
             item_id: message.item_id,
             from_user: message.from_user,
             text: message.text.into(),
-            layout: Cell::new((px(0.), false, false)),
+            layout: Cell::new((px(0.), px(0.), false)),
             measured: Rc::default(),
         }
     }
 
-    fn element(
-        message: &Entity<Self>,
-        layout: MessageLayout,
-        cx: &Context<Promptato>,
-    ) -> AnyElement {
+    fn element(message: &Entity<Self>, layout: MessageLayout, cx: &gpui_kit::App) -> AnyElement {
         let state = message.read(cx);
         state.layout.set(layout);
         if let Some((measured_layout, height)) = state.measured.get()
@@ -1484,14 +1447,23 @@ impl Render for CompletedMessage {
         let layout = self.layout.get();
         let measured = self.measured.clone();
         // A completed block keeps its measured height until the transcript width changes.
-        message_block(self.from_user, self.text.clone()).relative().w_full().child(
-            paint_canvas(
-                move |bounds, _, _| measured.set(Some((layout, bounds.size.height))),
-                |_, (), _, _| {},
+        div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .w_full()
+            .relative()
+            .when(self.from_user, gpui_kit::Styled::items_end)
+            .child(message_block(self.from_user, self.text.clone()).w_full())
+            .child(message_actions::actions(self.owner.clone(), self.text.clone(), self.from_user))
+            .child(
+                paint_canvas(
+                    move |bounds, _, _| measured.set(Some((layout, bounds.size.height))),
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0(),
             )
-            .absolute()
-            .inset_0(),
-        )
     }
 }
 

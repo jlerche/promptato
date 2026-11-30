@@ -1,4 +1,8 @@
-// promptato: max-lines=1756 -- the existing Codex request lifecycle and streaming state are kept together
+// promptato: max-lines=1797 -- the existing Codex request lifecycle and streaming state are kept together
+pub mod connections;
+mod models;
+pub use models::Model;
+
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -11,12 +15,13 @@ use async_process::Command;
 use futures_lite::{AsyncBufReadExt, AsyncWriteExt, StreamExt, future, io::BufReader};
 use serde_json::{Value, json};
 
-use crate::chat_search;
 use crate::review::{self, Approval};
+use crate::{chat_provider::ChatProvider, chat_search};
 use gpui_kit::component::diff::DiffFile;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const LOGIN_TIMEOUT: Duration = Duration::from_mins(20);
+pub const CODEX_PROVIDER: ChatProvider = ChatProvider { id: "codex", label: "Codex" };
 pub const VERIFICATION_URL: &str = "https://auth.openai.com/codex/device";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -48,14 +53,6 @@ impl Permissions {
             _ => None,
         }
     }
-}
-
-#[derive(Clone)]
-pub struct Model {
-    pub id: String,
-    pub name: String,
-    pub efforts: Vec<String>,
-    pub default_effort: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -112,7 +109,7 @@ pub enum Action {
     PrefetchProjectChats(Vec<ChatScope>),
     ListCodexProjects,
     ListModels,
-    ListConnectors,
+    Connection(connections::Request),
     ListMcpServers,
     BrowserEnabled(bool),
     ReadGoal(String),
@@ -127,6 +124,7 @@ pub enum Action {
         draft: Draft,
     },
     StopTurn,
+    Steer(String),
     DecideApproval {
         id: Value,
         accept: bool,
@@ -146,6 +144,7 @@ pub enum Status {
 
 #[derive(Clone)]
 pub struct ChatSummary {
+    pub provider: ChatProvider,
     updated_at: i64,
     pub id: String,
     pub title: String,
@@ -158,7 +157,14 @@ pub struct ChatMessage {
     pub text: String,
 }
 
+#[derive(Default)]
+pub struct ChatModel {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
 pub struct Conversation {
+    pub model: ChatModel,
     pub messages: Vec<ChatMessage>,
     pub patches: Vec<DiffFile>,
 }
@@ -173,7 +179,7 @@ pub enum Update {
     Account(Status),
     BrowserEnabled(bool, Option<String>),
     Models(Result<Vec<Model>>),
-    Connectors(Result<Vec<Connector>>),
+    Connection(connections::Event),
     McpServers(Result<Vec<McpServer>>),
     Goal { thread: String, objective: Option<String> },
     TurnAccepted,
@@ -188,6 +194,7 @@ pub enum Update {
     Stream(Vec<StreamChange>),
     TurnEnded { tail: Vec<StreamChange>, notice: Option<String> },
     StopFailed,
+    Steered(Result<(), String>),
     Approvals(Vec<Approval>),
     Diff(Vec<DiffFile>),
 
@@ -296,7 +303,13 @@ async fn connect(
                 Err(_) => std::future::pending().await,
             }
         });
-        let deadline = phase.deadline().into_iter().chain(rpc.search_deadline()).min();
+        let deadline = phase
+            .deadline()
+            .into_iter()
+            .chain(rpc.search_deadline())
+            .chain(rpc.steer_deadline())
+            .chain(rpc.connection_deadline())
+            .min();
         let event = match deadline {
             Some(deadline) => {
                 future::race(incoming, async {
@@ -339,6 +352,8 @@ async fn connect(
                 if phase.deadline().is_none_or(|deadline| deadline > Instant::now()) =>
             {
                 rpc.expire_search(statuses).await?;
+                rpc.expire_steer(statuses)?;
+                rpc.expire_connections(statuses).await?;
             }
             Incoming::Timeout
                 if matches!(phase, Phase::Waiting { reply: Reply::ListMcpServers { .. }, .. }) =>
@@ -371,6 +386,21 @@ async fn connect(
                         rpc.cancel_browser().await?;
                     }
                 }
+            }
+            Incoming::Action(Some(Action::Steer(text))) => {
+                if let Phase::Turning(turn) = &phase
+                    && turn.interrupt.is_none()
+                    && rpc.steer.is_none()
+                {
+                    rpc.steer_turn(turn, &text).await?;
+                } else {
+                    statuses.try_send(Update::Steered(Err(
+                        "There is no active turn ready to accept this follow-up.".into(),
+                    )))?;
+                }
+            }
+            Incoming::Action(Some(Action::Connection(request))) => {
+                rpc.connection_action(request).await?;
             }
             Incoming::Action(Some(Action::Search(request))) => {
                 rpc.search(request).await?;
@@ -443,15 +473,6 @@ async fn connect(
             {
                 statuses
                     .try_send(Update::ProjectRemoved(crate::projects::remove(&profile, &path)))?;
-            }
-            Incoming::Action(Some(Action::ListConnectors)) if matches!(phase, Phase::SignedIn) => {
-                phase = rpc
-                    .request(
-                        "app/list",
-                        json!({"limit": 100, "forceRefetch": true}),
-                        Reply::ListConnectors { entries: Vec::new(), cursor: None },
-                    )
-                    .await?;
             }
             Incoming::Action(Some(Action::ListMcpServers)) if matches!(phase, Phase::SignedIn) => {
                 phase = rpc.list_mcp_servers(Vec::new(), Vec::new()).await?;
@@ -615,7 +636,10 @@ async fn connect(
                         return Err(error).context("Codex sent an invalid JSON-RPC message");
                     }
                 };
-                if rpc.handle_search(statuses, &message)? {
+                if rpc.handle_steer(statuses, &message)?
+                    || rpc.handle_search(statuses, &message)?
+                    || rpc.handle_connection(statuses, &message).await?
+                {
                     continue;
                 }
                 rpc.observe_review(statuses, &message)?;
@@ -806,7 +830,6 @@ enum Reply {
     ListCodexProjects { entries: Vec<CodexProject>, cursors: Vec<String> },
     ReadChat(String),
     ListModels(Vec<Model>),
-    ListConnectors { entries: Vec<Connector>, cursor: Option<String> },
     ListMcpServers { entries: Vec<McpServer>, cursors: Vec<String> },
     ReadGoal(String),
     ClearGoal(String),
@@ -836,6 +859,9 @@ struct Rpc<W> {
     review: Review,
     searches: HashMap<u64, (SearchJob, Instant)>,
     browser: Option<crate::browser::Browser>,
+    steer: Option<(u64, Instant)>,
+    connections: HashMap<u64, (connections::Job, Instant)>,
+    linear_login: connections::LinearLogin,
 }
 
 impl<W: futures_lite::AsyncWrite + Unpin> Rpc<W> {
@@ -846,6 +872,9 @@ impl<W: futures_lite::AsyncWrite + Unpin> Rpc<W> {
             review: Review::default(),
             searches: HashMap::new(),
             browser: None,
+            steer: None,
+            connections: HashMap::new(),
+            linear_login: connections::LinearLogin::default(),
         }
     }
 
@@ -949,6 +978,50 @@ impl<W: futures_lite::AsyncWrite + Unpin> Rpc<W> {
         }
     }
 
+    async fn steer_turn(&mut self, turn: &Turn, text: &str) -> Result<()> {
+        let id = self.next_id();
+        self.send(json!({"id": id, "method": "turn/steer", "params": {
+            "threadId": turn.thread, "expectedTurnId": turn.id,
+            "input": [{"type": "text", "text": text}],
+        }}))
+        .await?;
+        self.steer = Some((id, Instant::now() + RPC_TIMEOUT));
+        Ok(())
+    }
+
+    fn handle_steer(&mut self, statuses: &Sender<Update>, message: &Value) -> Result<bool> {
+        if message.get("method").is_some()
+            || self.steer.is_none_or(|(id, _)| message["id"].as_u64() != Some(id))
+        {
+            return Ok(false);
+        }
+        self.steer = None;
+        let result = if message.get("result").is_some() {
+            Ok(())
+        } else {
+            Err(message["error"]["message"]
+                .as_str()
+                .unwrap_or("Codex rejected the follow-up.")
+                .into())
+        };
+        statuses.try_send(Update::Steered(result))?;
+        Ok(true)
+    }
+
+    fn steer_deadline(&self) -> Option<Instant> {
+        self.steer.map(|(_, deadline)| deadline)
+    }
+
+    fn expire_steer(&mut self, statuses: &Sender<Update>) -> Result<()> {
+        if self.steer_deadline().is_some_and(|deadline| deadline <= Instant::now()) {
+            self.steer = None;
+            statuses.try_send(Update::Steered(Err(
+                "Codex did not confirm the follow-up. Check the chat before retrying.".into(),
+            )))?;
+        }
+        Ok(())
+    }
+
     async fn search_request(&mut self, method: &str, params: Value, job: SearchJob) -> Result<()> {
         let id = self.next_id();
         self.send(json!({"id": id, "method": method, "params": params})).await?;
@@ -1021,12 +1094,13 @@ impl<W: futures_lite::AsyncWrite + Unpin> Rpc<W> {
                 token,
                 append,
                 error,
-                hits: chat_search::hits(result, true),
+                hits: chat_search::hits(result, true, CODEX_PROVIDER),
                 next_cursor: result["nextCursor"].as_str().map(str::to_owned),
             },
-            SearchJob::Titles { token } => {
-                chat_search::Response::Titles { token, hits: chat_search::hits(result, false) }
-            }
+            SearchJob::Titles { token } => chat_search::Response::Titles {
+                token,
+                hits: chat_search::hits(result, false, CODEX_PROVIDER),
+            },
             SearchJob::Occurrence { token } => chat_search::Response::Occurrence {
                 token,
                 item_id: result["data"][0]["itemId"].as_str().map(str::to_owned),
@@ -1268,12 +1342,6 @@ async fn handle_message(
                 ))))?;
                 return Ok(Phase::SignedIn);
             }
-            Reply::ListConnectors { .. } => {
-                statuses.try_send(Update::Connectors(Err(anyhow!(
-                    "Could not load connectors ({code})."
-                ))))?;
-                return Ok(Phase::SignedIn);
-            }
             Reply::ListMcpServers { .. } => {
                 statuses.try_send(Update::McpServers(Err(anyhow!(
                     "Could not load MCP servers ({code})."
@@ -1440,48 +1508,6 @@ async fn handle_message(
             statuses.try_send(Update::McpServers(Ok(entries)))?;
             Ok(Phase::SignedIn)
         }
-        Reply::ListConnectors { entries, cursor } => {
-            let Some(data) = result["data"].as_array() else {
-                statuses.try_send(Update::Connectors(Err(anyhow!(
-                    "Codex did not return a connector list."
-                ))))?;
-                return Ok(Phase::SignedIn);
-            };
-            let mut entries = entries.clone();
-            for item in data {
-                let Some(connector) = read_connector(item) else {
-                    continue;
-                };
-                if !entries.iter().any(|entry| entry.id == connector.id) {
-                    entries.push(connector);
-                }
-            }
-            if let Some(next) = result["nextCursor"].as_str().filter(|next| !next.is_empty()) {
-                if cursor.as_deref() == Some(next) {
-                    statuses.try_send(Update::Connectors(Err(anyhow!(
-                        "Codex returned a repeated connector cursor."
-                    ))))?;
-                    return Ok(Phase::SignedIn);
-                }
-                return rpc
-                    .request(
-                        "app/list",
-                        json!({"limit":100,"cursor":next,"forceRefetch":false}),
-                        Reply::ListConnectors { entries, cursor: Some(next.into()) },
-                    )
-                    .await;
-            }
-            entries.sort_by_cached_key(|entry| {
-                let name = entry.name.to_lowercase();
-                let priority = ["slack", "notion", "linear"]
-                    .iter()
-                    .position(|preferred| name == *preferred)
-                    .unwrap_or(3);
-                (priority, name)
-            });
-            statuses.try_send(Update::Connectors(Ok(entries)))?;
-            Ok(Phase::SignedIn)
-        }
         Reply::ListModels(previous) => {
             let Some(models) = result["data"].as_array() else {
                 statuses
@@ -1489,22 +1515,7 @@ async fn handle_message(
                 return Ok(Phase::SignedIn);
             };
             let mut all = previous.clone();
-            all.extend(models.iter().filter_map(|model| {
-                let id = model["model"].as_str().or_else(|| model["id"].as_str())?;
-                let name =
-                    model["displayName"].as_str().filter(|name| !name.is_empty()).unwrap_or(id);
-                (model["hidden"] != true).then(|| Model {
-                    id: id.into(),
-                    name: name.into(),
-                    default_effort: model["defaultReasoningEffort"].as_str().map(str::to_owned),
-                    efforts: model["supportedReasoningEfforts"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|option| option["reasoningEffort"].as_str().map(str::to_owned))
-                        .collect(),
-                })
-            }));
+            all.extend(models.iter().filter_map(Model::from_rpc));
             if let Some(cursor) = result["nextCursor"].as_str().filter(|cursor| !cursor.is_empty())
             {
                 return rpc
@@ -1607,7 +1618,7 @@ impl ProjectHistory {
         } else {
             next.entries.sort_by_key(|chat| std::cmp::Reverse(chat.updated_at));
             let mut seen = std::collections::HashSet::new();
-            next.entries.retain(|chat| seen.insert(chat.id.clone()));
+            next.entries.retain(|chat| seen.insert((chat.provider.id, chat.id.clone())));
             self.publish(statuses, Ok(next.entries))?;
             return Ok(Phase::SignedIn);
         }
@@ -1642,6 +1653,15 @@ fn read_mcp_server(item: &Value) -> Option<McpServer> {
     })
 }
 
+fn safe_https_url(link: &str) -> Option<url::Url> {
+    url::Url::parse(link).ok().filter(|url| {
+        url.scheme() == "https"
+            && url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
+}
+
 fn read_connector(item: &Value) -> Option<Connector> {
     Some(Connector {
         id: item["id"].as_str()?.into(),
@@ -1650,15 +1670,7 @@ fn read_connector(item: &Value) -> Option<Connector> {
             .as_str()
             .filter(|text| !text.trim().is_empty())
             .map(str::to_owned),
-        install_url: item["installUrl"]
-            .as_str()
-            .and_then(|link| url::Url::parse(link).ok())
-            .filter(|link| {
-                link.scheme() == "https"
-                    && link.has_host()
-                    && link.username().is_empty()
-                    && link.password().is_none()
-            }),
+        install_url: item["installUrl"].as_str().and_then(safe_https_url),
         accessible: item["isAccessible"].as_bool().unwrap_or(false),
         enabled: item["isEnabled"].as_bool().unwrap_or(true),
     })
@@ -1681,6 +1693,7 @@ fn read_chat_list(result: &Value) -> Result<Vec<ChatSummary>> {
                 .find(|title| !title.trim().is_empty())
                 .unwrap_or("Untitled chat");
             Ok(ChatSummary {
+                provider: CODEX_PROVIDER,
                 id: id.into(),
                 updated_at: thread["updatedAt"].as_i64().unwrap_or_default(),
                 cwd: thread["cwd"].as_str().map(PathBuf::from).filter(|path| path.is_absolute()),
@@ -1749,7 +1762,14 @@ fn read_conversation(result: &Value) -> Result<Conversation> {
             (!patches.is_empty()).then_some(patches)
         })
         .unwrap_or_default();
-    Ok(Conversation { messages, patches })
+    Ok(Conversation {
+        messages,
+        patches,
+        model: ChatModel {
+            model: result["thread"]["model"].as_str().map(str::to_owned),
+            effort: result["thread"]["reasoningEffort"].as_str().map(str::to_owned),
+        },
+    })
 }
 
 #[cfg(test)]

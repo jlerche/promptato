@@ -2,6 +2,7 @@
 mod app_server;
 mod attachments;
 mod browser;
+mod chat_provider;
 mod chat_search;
 mod chrome;
 mod codex_profile;
@@ -87,6 +88,12 @@ impl Promptato {
         view.connect(window, cx);
         cx.observe_window_bounds(window, |view, window, _| view.save_window_resize(window))
             .detach();
+        cx.observe_window_activation(window, |view, window, cx| {
+            if window.is_window_active() {
+                view.refresh_connections_on_return(cx);
+            }
+        })
+        .detach();
         let handle = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             handle.update(cx, |view, cx| view.close(window, cx)).is_err()
@@ -461,8 +468,10 @@ impl Promptato {
 impl Render for Promptato {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = match &self.status {
-            Status::SignedIn { email, plan } => self.workspace(email, plan, window, cx),
-            _ => self.account_setup(cx),
+            Status::SignedIn { email, plan } => {
+                self.workspace(email, plan, window, cx).into_any_element()
+            }
+            _ => self.account_setup(cx).into_any_element(),
         };
         div()
             .relative()
@@ -521,7 +530,7 @@ impl Render for Promptato {
     reason = "Existing callback and protocol branches stay together during lint adoption."
 )]
 fn main() {
-    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(|cx| {
+    gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(|cx| {
         gpui_kit::init(cx);
         search_view::bind_keys(cx);
         Theme::change(ThemeMode::Light, None, cx);

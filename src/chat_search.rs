@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
+use crate::chat_provider::ChatProvider;
+
 pub enum Request {
     Results { token: u64, query: String, cursor: Option<String>, archived: bool },
     Occurrence { token: u64, thread: String, query: String },
@@ -10,6 +12,7 @@ pub enum Request {
 
 #[derive(Clone)]
 pub struct Hit {
+    pub provider: ChatProvider,
     pub id: String,
     pub title: String,
     pub cwd: Option<PathBuf>,
@@ -34,7 +37,7 @@ pub enum Response {
     },
 }
 
-pub fn hits(result: &Value, content: bool) -> Vec<Hit> {
+pub fn hits(result: &Value, content: bool, provider: ChatProvider) -> Vec<Hit> {
     result["data"]
         .as_array()
         .into_iter()
@@ -48,6 +51,7 @@ pub fn hits(result: &Value, content: bool) -> Vec<Hit> {
                 .find(|text| !text.trim().is_empty())
                 .unwrap_or("Untitled chat");
             Some(Hit {
+                provider,
                 id: id.into(),
                 title: title.split_whitespace().collect::<Vec<_>>().join(" "),
                 cwd: thread["cwd"].as_str().map(PathBuf::from),

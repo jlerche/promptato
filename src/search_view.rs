@@ -118,9 +118,12 @@ impl SearchView {
     }
 
     fn results(&self) -> impl Iterator<Item = &Hit> {
-        self.content.iter().chain(
-            self.titles.iter().filter(|title| !self.content.iter().any(|hit| hit.id == title.id)),
-        )
+        self.content.iter().chain(self.titles.iter().filter(|title| {
+            !self
+                .content
+                .iter()
+                .any(|hit| hit.provider.id == title.provider.id && hit.id == title.id)
+        }))
     }
 }
 
@@ -220,7 +223,9 @@ impl Promptato {
                     self.search.content.clear();
                 }
                 for hit in hits {
-                    if !self.search.content.iter().any(|existing| existing.id == hit.id) {
+                    if !self.search.content.iter().any(|existing| {
+                        existing.provider.id == hit.provider.id && existing.id == hit.id
+                    }) {
                         self.search.content.push(hit);
                     }
                 }
@@ -331,6 +336,7 @@ impl Promptato {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(hit.title.clone()),
                             )
+                            .child(hit.provider.tag())
                             .when_some(project, |row, project| {
                                 row.child(div().text_xs().text_color(rgb(MUTED)).child(project))
                             }),
