@@ -1,9 +1,11 @@
 use gpui_kit::assets::IconName;
-// promptato: max-lines=1557 -- the existing workspace state and GPUI event handlers are kept together
+// promptato: max-lines=1638 -- the existing workspace state and GPUI event handlers are kept together
+mod activity;
 mod connector_settings;
 mod follow_up;
 mod message_actions;
 mod model_picker;
+mod prediction;
 mod settings;
 mod sidebar;
 mod transcript;
@@ -18,9 +20,10 @@ use gpui_kit::component::{
     Disableable, Sizable, Size,
     button::ButtonVariants,
     diff::{Diff, DiffFile, DiffState},
-    input::{Input, Textarea},
+    input::Input,
     menu::{DropdownMenu, PopupMenuItem},
     sidebar::SidebarToggleButton,
+    text::{TextView, TextViewState},
 };
 use gpui_kit::{
     AnyElement, Context, Div, Entity, FollowMode, FontWeight, ListState, PathPromptOptions, Pixels,
@@ -97,7 +100,10 @@ pub struct Workspace {
     collapsed_projects: HashSet<ChatScope>,
     expanded_history: HashSet<ChatScope>,
     live: Option<Entity<LiveReply>>,
+    live_index: Option<usize>,
+    activities: HashMap<String, Entity<CompletedMessage>>,
     stopping: bool,
+    prediction: Option<prediction::ComposerPrediction>,
     notice: Option<String>,
     scroll: ListState,
     chat_model: Option<crate::app_server::ChatModel>,
@@ -138,7 +144,10 @@ impl Default for Workspace {
             collapsed_projects: HashSet::new(),
             expanded_history: HashSet::new(),
             live: None,
+            live_index: None,
+            activities: HashMap::new(),
             stopping: false,
+            prediction: None,
             notice: None,
             scroll: transcript_scroll(),
             chat_model: None,
@@ -280,6 +289,13 @@ impl Promptato {
                                     .collect(),
                             ));
                             self.set_diff(conversation.patches, cx);
+                            if let Some(turn) = conversation.latest_completed_turn {
+                                self.request_prediction(
+                                    crate::app_server::prediction::Source { thread: id, turn },
+                                    true,
+                                    cx,
+                                );
+                            }
                         }
                         Err(error) => *messages = Load::Failed(error.to_string()),
                     }
@@ -333,6 +349,7 @@ impl Promptato {
                 self.workspace.pending_message = None;
                 self.apply_stream(tail, cx);
                 self.finish_reply(None, cx);
+                self.finish_activities(notice.is_some(), cx);
                 self.workspace.live = None;
                 self.workspace.notice = notice;
                 self.workspace.stopping = false;
@@ -343,6 +360,8 @@ impl Promptato {
                     self.send_automatic_follow_up(cx);
                 }
             }
+            Update::PredictionCandidate(source) => self.request_prediction(source, false, cx),
+            Update::Prediction { source, text } => self.receive_prediction(&source, text),
             Update::StopFailed => {
                 self.workspace.stopping = false;
                 self.workspace.notice = Some("Could not stop the turn. Try again.".into());
@@ -547,6 +566,7 @@ impl Promptato {
     }
 
     fn reset_draft_extras(&mut self) {
+        self.clear_prediction();
         self.workspace.attachments.clear();
         self.workspace.goal = None;
         self.workspace.goal_edit = GoalEdit::Keep;
@@ -750,7 +770,14 @@ impl Promptato {
         }
         for change in changes {
             match change {
+                StreamChange::Activity(change) => self.apply_activity(change, cx),
                 StreamChange::Append(delta) => {
+                    if self.workspace.live_index.is_none()
+                        && let Page::Chat { messages: Load::Ready(messages), .. } =
+                            &self.workspace.page
+                    {
+                        self.workspace.live_index = Some(messages.len());
+                    }
                     if let Some(live) = &self.workspace.live {
                         live.update(cx, |reply, cx| {
                             reply.text.push_str(&delta);
@@ -768,18 +795,23 @@ impl Promptato {
     }
 
     fn finish_reply(&mut self, text: Option<String>, cx: &mut Context<Self>) {
+        let live_index = self.workspace.live_index.take();
         if let Some(live) = &self.workspace.live
             && let Page::Chat { messages: Load::Ready(messages), .. } = &mut self.workspace.page
         {
             let text = text.unwrap_or_else(|| live.read(cx).text.clone());
             if !text.is_empty() {
                 let owner = cx.weak_entity();
-                Rc::make_mut(messages).push(cx.new(|_| {
-                    CompletedMessage::new(
-                        ChatMessage { item_id: None, from_user: false, text },
-                        owner.clone(),
-                    )
-                }));
+                let index = live_index.unwrap_or(messages.len());
+                Rc::make_mut(messages).insert(
+                    index,
+                    cx.new(|_| {
+                        CompletedMessage::new(
+                            ChatMessage { activity: None, item_id: None, from_user: false, text },
+                            owner.clone(),
+                        )
+                    }),
+                );
             }
         }
     }
@@ -856,6 +888,7 @@ impl Promptato {
     }
 
     fn start_turn_preview(&mut self, visible: String, cx: &mut Context<Self>) {
+        self.clear_prediction();
         self.workspace.pending_message = Some(visible);
         self.workspace.notice = None;
         self.workspace.diff = None;
@@ -1008,7 +1041,7 @@ impl Promptato {
                     .when(!self.workspace.attachments.is_empty(), |frame| {
                         frame.child(self.attachment_chips(cx))
                     })
-                    .child(Textarea::new(&self.composer).appearance(false).disabled(input_disabled))
+                    .child(self.prediction_input(input_disabled, cx))
                     .child(
                         div()
                             .flex()
@@ -1028,6 +1061,7 @@ impl Promptato {
                                     .when(running, |controls| {
                                         controls.child(self.queue_action(input_disabled, cx))
                                     })
+                                    .child(self.vim_toggle(cx))
                                     .child(action),
                             ),
                     ),
@@ -1413,6 +1447,9 @@ struct CompletedMessage {
     item_id: Option<String>,
     from_user: bool,
     text: SharedString,
+    activity: Option<crate::app_server::activity::Activity>,
+    activity_open: bool,
+    markdown: Option<Entity<TextViewState>>,
     layout: Cell<MessageLayout>,
     measured: Rc<Cell<Option<MessageMeasurement>>>,
 }
@@ -1424,6 +1461,9 @@ impl CompletedMessage {
             item_id: message.item_id,
             from_user: message.from_user,
             text: message.text.into(),
+            activity: message.activity,
+            activity_open: false,
+            markdown: None,
             layout: Cell::new((px(0.), px(0.), false)),
             measured: Rc::default(),
         }
@@ -1440,10 +1480,31 @@ impl CompletedMessage {
         }
         message.clone().into_any_element()
     }
+
+    fn markdown_view(&mut self, cx: &mut Context<Self>) -> Option<TextView> {
+        if self.from_user || (self.activity.is_some() && !self.activity_open) {
+            return None;
+        }
+        if self.markdown.is_none() {
+            let text = self
+                .activity
+                .as_ref()
+                .map_or_else(|| self.text.to_string(), activity::summary_text);
+            let state = cx.new(|cx| TextViewState::markdown(&text, cx));
+            cx.observe(&state, |row, _, cx| {
+                row.measured.set(None);
+                cx.notify();
+            })
+            .detach();
+            self.markdown = Some(state);
+        }
+        self.markdown.as_ref().map(|state| format_transcript_markdown(TextView::new(state)))
+    }
 }
 
 impl Render for CompletedMessage {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let markdown = self.markdown_view(cx);
         let layout = self.layout.get();
         let measured = self.measured.clone();
         // A completed block keeps its measured height until the transcript width changes.
@@ -1454,8 +1515,18 @@ impl Render for CompletedMessage {
             .w_full()
             .relative()
             .when(self.from_user, gpui_kit::Styled::items_end)
-            .child(message_block(self.from_user, self.text.clone()).w_full())
-            .child(message_actions::actions(self.owner.clone(), self.text.clone(), self.from_user))
+            .map(|row| {
+                if let Some(activity) = &self.activity {
+                    row.child(self.activity_block(activity, markdown, cx))
+                } else {
+                    row.child(message_block(self.from_user, self.text.clone(), markdown).w_full())
+                        .child(message_actions::actions(
+                            self.owner.clone(),
+                            self.text.clone(),
+                            self.from_user,
+                        ))
+                }
+            })
             .child(
                 paint_canvas(
                     move |bounds, _, _| measured.set(Some((layout, bounds.size.height))),
@@ -1476,12 +1547,19 @@ impl Render for LiveReply {
         if self.text.is_empty() {
             div().text_sm().text_color(rgb(MUTED)).child("Codex is working…")
         } else {
-            message_block(false, self.text.clone().into())
+            message_block(
+                false,
+                SharedString::default(),
+                Some(format_transcript_markdown(TextView::markdown(
+                    "live-reply",
+                    self.text.clone(),
+                ))),
+            )
         }
     }
 }
 
-fn message_block(from_user: bool, text: SharedString) -> Div {
+fn message_block(from_user: bool, text: SharedString, markdown: Option<TextView>) -> Div {
     div().flex().when(from_user, gpui_kit::Styled::justify_end).child(
         div()
             .min_w_0()
@@ -1490,8 +1568,23 @@ fn message_block(from_user: bool, text: SharedString) -> Div {
             .when(from_user, |bubble| {
                 bubble.max_w(gpui_kit::relative(0.82)).rounded_lg().bg(rgb(HOVER)).px_4().py_2()
             })
-            .child(text),
+            .map(
+                |bubble| {
+                    if from_user { bubble.child(text) } else { bubble.w_full().children(markdown) }
+                },
+            ),
     )
+}
+
+fn format_transcript_markdown(view: TextView) -> TextView {
+    view.stream_fade(false)
+        .link(|link, _| {
+            url::Url::parse(link.url.as_str())
+                .ok()
+                .filter(|url| matches!(url.scheme(), "https" | "http"))
+                .map(|_| link.clone())
+        })
+        .image_source(|_| gpui_kit::ImageSource::Custom(std::sync::Arc::new(|_, _| None)))
 }
 
 impl<T> From<anyhow::Result<T>> for Load<T> {

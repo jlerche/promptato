@@ -61,6 +61,7 @@ impl Promptato {
         );
         let scroll = &self.workspace.scroll;
         let live = self.workspace.live.clone();
+        let live_index = self.workspace.live_index.unwrap_or(messages.len());
         let approvals = self.workspace.approvals.clone();
         let owner = cx.weak_entity();
         let count = messages.len() + usize::from(live.is_some()) + approvals.len();
@@ -75,7 +76,12 @@ impl Promptato {
             .child(
                 list(scroll.clone(), move |index, _, cx| {
                     let content = div().w_full().max_w(px(680.));
-                    let content = if let Some(message) = messages.get(index) {
+                    let message_index = index - usize::from(live.is_some() && index > live_index);
+                    let content = if let Some(live) = &live
+                        && index == live_index
+                    {
+                        content.child(live.clone())
+                    } else if let Some(message) = messages.get(message_index) {
                         content
                             .when(
                                 highlight.as_ref().is_some_and(|id| {
@@ -84,10 +90,6 @@ impl Promptato {
                                 |item| item.rounded_md().bg(rgb(HOVER)),
                             )
                             .child(CompletedMessage::element(message, layout, cx))
-                    } else if let Some(live) = &live
-                        && index == messages.len()
-                    {
-                        content.child(live.clone())
                     } else {
                         let offset = messages.len() + usize::from(live.is_some());
                         content.children(approvals.get(index - offset).map(|card| {

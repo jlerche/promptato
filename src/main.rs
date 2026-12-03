@@ -7,6 +7,7 @@ mod chat_search;
 mod chrome;
 mod codex_profile;
 mod codex_projects;
+mod composer_vim;
 mod projects;
 mod review;
 mod search_view;
@@ -29,6 +30,7 @@ use gpui_kit::{
 struct Promptato {
     status: Status,
     workspace: workspace::Workspace,
+    vim: vimcore::state::VimState,
     composer: Entity<TextareaState>,
     goal_input: Entity<InputState>,
     search: search_view::SearchView,
@@ -59,16 +61,21 @@ impl Promptato {
         });
         cx.subscribe_in(&composer, window, |view, _, event, window, cx| match event {
             InputEvent::PressEnter { shift: false, .. } => view.submit_prompt(window, cx),
-            InputEvent::Change => cx.notify(),
+            InputEvent::Change => {
+                view.clear_prediction();
+                cx.notify();
+            }
             _ => {}
         })
         .detach();
+        Self::bind_composer_vim(cx);
         let goal_input = cx.new(|cx| InputState::new(window, cx).placeholder("Describe the goal"));
         let (window_saves, changes) = async_channel::unbounded();
         cx.background_executor().spawn(window_preferences::save_changes(changes)).detach();
         let mut view = Self {
             status: Status::Connecting,
             workspace: workspace::Workspace::default(),
+            vim: vimcore::state::VimState::new(),
             composer,
             goal_input,
             search: search_view::SearchView::new(window, cx),

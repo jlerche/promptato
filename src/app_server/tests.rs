@@ -168,6 +168,10 @@ fn coalesces_deltas_and_carries_pending_changes_into_completion() {
         Update::TurnEnded { tail, notice: None } if matches!(tail.as_slice(),
             [StreamChange::Complete(Some(text))] if text == "one two")
     ));
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        Update::PredictionCandidate(source) if source.thread == "chat" && source.turn == "turn"
+    ));
     assert!(events.is_empty());
 }
 
@@ -278,4 +282,51 @@ fn chat_history_preserves_model_and_effort_when_codex_provides_them() -> anyhow:
     assert_eq!(older.model.model, None);
     assert_eq!(older.model.effort, None);
     Ok(())
+}
+
+#[test]
+fn reopened_chat_uses_its_latest_completed_turn_for_predictions() -> Result<()> {
+    let chat = super::read_conversation(&json!({"thread": {"turns": [
+        {"id": "older", "status": "completed"},
+        {"id": "latest-completed", "status": "completed"},
+        {"id": "failed", "status": "failed"}
+    ]}}))?;
+    assert_eq!(chat.latest_completed_turn.as_deref(), Some("latest-completed"));
+
+    let chat = super::read_conversation(&json!({"thread": {"turns": [
+        {"id": "in-progress", "status": "inProgress"}
+    ]}}))?;
+    assert_eq!(chat.latest_completed_turn, None);
+    Ok(())
+}
+
+#[test]
+fn chat_history_keeps_activity_order_and_uses_only_the_reasoning_summary() -> Result<()> {
+    let chat = super::read_conversation(&json!({"thread": {"turns": [{"items": [
+        {"type": "reasoning", "id": "think", "summary": ["Check the files"], "content": ["hidden"]},
+        {"type": "commandExecution", "id": "command", "status": "declined", "command": "cargo fmt --check"},
+        {"type": "mcpToolCall", "id": "mcp", "status": "failed", "server": "fixture", "tool": "lookup"},
+        {"type": "agentMessage", "id": "reply", "text": "Done"}
+    ]}]}}))?;
+    let ids: Vec<_> =
+        chat.messages.iter().filter_map(|message| message.item_id.as_deref()).collect();
+    assert_eq!(ids, ["think", "command", "mcp", "reply"]);
+    let mut activities = chat.messages.iter().filter_map(|message| message.activity.as_ref());
+    let Some(thinking) = activities.next() else { anyhow::bail!("Missing thinking activity") };
+    assert_eq!(thinking.summary.values().collect::<Vec<_>>(), ["Check the files"]);
+    let Some(command) = activities.next() else { anyhow::bail!("Missing command activity") };
+    assert!(command.status == super::activity::ActivityStatus::Declined);
+    let Some(mcp) = activities.next() else { anyhow::bail!("Missing MCP activity") };
+    assert_eq!(mcp.detail.as_deref(), Some("fixture · lookup"));
+    assert!(mcp.status == super::activity::ActivityStatus::Failed);
+    Ok(())
+}
+
+#[test]
+fn active_writer_error_tells_the_user_the_draft_is_preserved() {
+    let error =
+        json!({"message": "thread-store conflict: thread test already has an active writer"});
+    let notice = super::turn_start_error(&error, -32603);
+    assert!(notice.contains("in use by another Codex session"));
+    assert!(notice.contains("Your draft is still here"));
 }

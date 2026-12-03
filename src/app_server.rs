@@ -1,6 +1,8 @@
-// promptato: max-lines=1797 -- the existing Codex request lifecycle and streaming state are kept together
+// promptato: max-lines=1852 -- the existing Codex request lifecycle and streaming state are kept together
+pub mod activity;
 pub mod connections;
 mod models;
+pub mod prediction;
 pub use models::Model;
 
 use std::collections::{HashMap, VecDeque};
@@ -103,6 +105,10 @@ use crate::codex_projects::{ChatScope, CodexProject};
 
 pub enum Action {
     Search(chat_search::Request),
+    Predict {
+        source: prediction::Source,
+        resume: bool,
+    },
     SignIn,
     Cancel,
     ListChats(ChatScope),
@@ -152,6 +158,7 @@ pub struct ChatSummary {
 }
 
 pub struct ChatMessage {
+    pub activity: Option<activity::Activity>,
     pub item_id: Option<String>,
     pub from_user: bool,
     pub text: String,
@@ -164,12 +171,14 @@ pub struct ChatModel {
 }
 
 pub struct Conversation {
+    pub latest_completed_turn: Option<String>,
     pub model: ChatModel,
     pub messages: Vec<ChatMessage>,
     pub patches: Vec<DiffFile>,
 }
 
 pub enum StreamChange {
+    Activity(activity::Change),
     Append(String),
     Complete(Option<String>),
 }
@@ -194,6 +203,8 @@ pub enum Update {
     Stream(Vec<StreamChange>),
     TurnEnded { tail: Vec<StreamChange>, notice: Option<String> },
     StopFailed,
+    PredictionCandidate(prediction::Source),
+    Prediction { source: prediction::Source, text: String },
     Steered(Result<(), String>),
     Approvals(Vec<Approval>),
     Diff(Vec<DiffFile>),
@@ -309,6 +320,7 @@ async fn connect(
             .chain(rpc.search_deadline())
             .chain(rpc.steer_deadline())
             .chain(rpc.connection_deadline())
+            .chain(rpc.prediction_deadline())
             .min();
         let event = match deadline {
             Some(deadline) => {
@@ -354,6 +366,7 @@ async fn connect(
                 rpc.expire_search(statuses).await?;
                 rpc.expire_steer(statuses)?;
                 rpc.expire_connections(statuses).await?;
+                rpc.expire_prediction().await?;
             }
             Incoming::Timeout
                 if matches!(phase, Phase::Waiting { reply: Reply::ListMcpServers { .. }, .. }) =>
@@ -401,6 +414,9 @@ async fn connect(
             }
             Incoming::Action(Some(Action::Connection(request))) => {
                 rpc.connection_action(request).await?;
+            }
+            Incoming::Action(Some(Action::Predict { source, resume })) => {
+                rpc.predict(source, resume).await?;
             }
             Incoming::Action(Some(Action::Search(request))) => {
                 rpc.search(request).await?;
@@ -639,6 +655,7 @@ async fn connect(
                 if rpc.handle_steer(statuses, &message)?
                     || rpc.handle_search(statuses, &message)?
                     || rpc.handle_connection(statuses, &message).await?
+                    || rpc.handle_prediction(statuses, &message).await?
                 {
                     continue;
                 }
@@ -736,6 +753,13 @@ impl Turn {
         if self.interrupt.is_none() {
             self.deadline = Instant::now() + TURN_TIMEOUT;
         }
+        if params["turnId"] == self.id
+            && let Some(change) = message["method"]
+                .as_str()
+                .and_then(|method| activity::Change::from_event(method, params))
+        {
+            self.push_activity(updates, change)?;
+        }
         match message["method"].as_str() {
             Some("turn/diff/updated") if params["turnId"] == self.id => {
                 if let Some(diff) = params["diff"].as_str()
@@ -775,25 +799,34 @@ impl Turn {
                 )?;
             }
             Some("turn/completed") if params["turn"]["id"] == self.id => {
-                let notice = match params["turn"]["status"].as_str() {
-                    Some("completed") => None,
-                    Some("interrupted") => Some("Turn stopped.".into()),
-                    _ => Some(
-                        params["turn"]["error"]["message"]
-                            .as_str()
-                            .unwrap_or("Codex could not complete this turn.")
-                            .into(),
-                    ),
-                };
-                updates.try_send(Update::TurnEnded {
-                    tail: std::mem::take(&mut self.pending),
-                    notice,
-                })?;
+                self.complete(updates, &params["turn"])?;
                 return Ok(true);
             }
             _ => {}
         }
         Ok(false)
+    }
+
+    fn complete(&mut self, updates: &Sender<Update>, turn: &Value) -> Result<()> {
+        let notice = match turn["status"].as_str() {
+            Some("completed") => None,
+            Some("interrupted") => Some("Turn stopped.".into()),
+            _ => Some(
+                turn["error"]["message"]
+                    .as_str()
+                    .unwrap_or("Codex could not complete this turn.")
+                    .into(),
+            ),
+        };
+        let predict = notice.is_none() && self.interrupt.is_none();
+        updates.try_send(Update::TurnEnded { tail: std::mem::take(&mut self.pending), notice })?;
+        if predict {
+            updates.try_send(Update::PredictionCandidate(prediction::Source {
+                thread: self.thread.clone(),
+                turn: self.id.clone(),
+            }))?;
+        }
+        Ok(())
     }
 
     fn append(&mut self, updates: &Sender<Update>, item: Option<&str>, text: &str) -> Result<()> {
@@ -809,6 +842,20 @@ impl Turn {
         } else {
             self.push(updates, StreamChange::Append(text.into()))
         }
+    }
+
+    fn push_activity(&mut self, updates: &Sender<Update>, change: activity::Change) -> Result<()> {
+        if let (
+            Some(StreamChange::Activity(activity::Change::Summary { id, index, text })),
+            activity::Change::Summary { id: next_id, index: next_index, text: delta },
+        ) = (self.pending.last_mut(), &change)
+            && id == next_id
+            && index == next_index
+        {
+            text.push_str(delta);
+            return Ok(());
+        }
+        self.push(updates, StreamChange::Activity(change))
     }
 
     fn push(&mut self, updates: &Sender<Update>, change: StreamChange) -> Result<()> {
@@ -862,6 +909,8 @@ struct Rpc<W> {
     steer: Option<(u64, Instant)>,
     connections: HashMap<u64, (connections::Job, Instant)>,
     linear_login: connections::LinearLogin,
+    prediction: Option<prediction::Job>,
+    next_prediction: Option<(prediction::Source, bool)>,
 }
 
 impl<W: futures_lite::AsyncWrite + Unpin> Rpc<W> {
@@ -875,6 +924,8 @@ impl<W: futures_lite::AsyncWrite + Unpin> Rpc<W> {
             steer: None,
             connections: HashMap::new(),
             linear_login: connections::LinearLogin::default(),
+            prediction: None,
+            next_prediction: None,
         }
     }
 
@@ -1257,6 +1308,17 @@ impl<W: futures_lite::AsyncWrite + Unpin> Rpc<W> {
     }
 }
 
+fn turn_start_error(error: &Value, code: i64) -> String {
+    let message = error["message"].as_str().filter(|message| !message.is_empty());
+    if message.is_some_and(|message| message.contains("already has an active writer")) {
+        return "This chat is in use by another Codex session. Close the other Codex session or start a new chat. Your draft is still here.".into();
+    }
+    message.map_or_else(
+        || format!("Could not start the turn (Codex error {code})."),
+        |message| format!("Could not start the turn: {message}"),
+    )
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "Keep the existing control flow together while adopting the lint policy."
@@ -1320,7 +1382,7 @@ async fn handle_message(
                 rpc.review = Review::default();
                 statuses.try_send(Update::TurnEnded {
                     tail: Vec::new(),
-                    notice: Some(format!("Could not start the turn ({code}).")),
+                    notice: Some(turn_start_error(error, code)),
                 })?;
                 return Ok(Phase::SignedIn);
             }
@@ -1739,9 +1801,17 @@ fn read_conversation(result: &Value) -> Result<Conversation> {
                         .join("\n"),
                 ),
                 "agentMessage" => (false, item["text"].as_str()?.into()),
-                _ => return None,
+                _ => {
+                    return Some(ChatMessage {
+                        activity: Some(activity::Activity::from_item(item, false)?),
+                        item_id: item["id"].as_str().map(str::to_owned),
+                        from_user: false,
+                        text: String::new(),
+                    });
+                }
             };
             (!text.trim().is_empty()).then_some(ChatMessage {
+                activity: None,
                 item_id: item["id"].as_str().map(str::to_owned),
                 from_user,
                 text,
@@ -1763,6 +1833,12 @@ fn read_conversation(result: &Value) -> Result<Conversation> {
         })
         .unwrap_or_default();
     Ok(Conversation {
+        latest_completed_turn: turns
+            .iter()
+            .rev()
+            .find(|turn| turn["status"] == "completed")
+            .and_then(|turn| turn["id"].as_str())
+            .map(str::to_owned),
         messages,
         patches,
         model: ChatModel {

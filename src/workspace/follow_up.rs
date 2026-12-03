@@ -229,7 +229,10 @@ impl Promptato {
         if let Page::Chat { messages: Load::Ready(messages), .. } = &mut self.workspace.page {
             let owner = cx.weak_entity();
             std::rc::Rc::make_mut(messages).push(cx.new(|_| {
-                CompletedMessage::new(ChatMessage { item_id: None, from_user: true, text }, owner)
+                CompletedMessage::new(
+                    ChatMessage { activity: None, item_id: None, from_user: true, text },
+                    owner,
+                )
             }));
             self.workspace.scroll.scroll_to_end();
         }

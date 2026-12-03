@@ -24,6 +24,7 @@ pub struct WindowPreferences {
     pub size: Size<Pixels>,
     pub sidebar_width: Pixels,
     pub maximized: bool,
+    pub composer_vim: bool,
     pub codex_profile: CodexProfile,
     pub model: Option<String>,
     pub use_codex_default_model: bool,
@@ -37,6 +38,7 @@ impl Default for WindowPreferences {
             size: size(px(960.), px(640.)),
             sidebar_width: px(208.),
             maximized: false,
+            composer_vim: false,
             codex_profile: CodexProfile::Normal,
             model: None,
             use_codex_default_model: false,
@@ -72,6 +74,7 @@ impl WindowPreferences {
                 value["sidebar_width"].as_f64().unwrap_or(208.).clamp(150., 440.) as f32
             ),
             maximized: value["maximized"].as_bool().unwrap_or(false),
+            composer_vim: value["composer_vim"].as_bool().unwrap_or(false),
             model: value["model"].as_str().map(str::to_owned),
             use_codex_default_model: value["use_codex_default_model"].as_bool().unwrap_or(false),
             model_efforts: serde_json::from_value(value["model_efforts"].clone())
@@ -147,6 +150,7 @@ impl WindowPreferences {
             "width": self.size.width.to_f64(),
             "height": self.size.height.to_f64(),
             "maximized": self.maximized,
+            "composer_vim": self.composer_vim,
             "sidebar_width": self.sidebar_width.to_f64(),
             "model": self.model,
             "use_codex_default_model": self.use_codex_default_model,

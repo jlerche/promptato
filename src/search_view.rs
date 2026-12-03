@@ -44,6 +44,10 @@ gpui_kit::actions!(
         PreviousResult,
         #[derive(Eq)]
         OpenResult,
+        #[derive(Eq)]
+        AcceptPrediction,
+        #[derive(Eq)]
+        DismissPrediction,
     ]
 );
 
@@ -67,6 +71,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", NextResult, Some("ChatSearch")),
         KeyBinding::new("up", PreviousResult, Some("ChatSearch")),
         KeyBinding::new("enter", OpenResult, Some("ChatSearch")),
+        KeyBinding::new("tab", AcceptPrediction, Some("ComposerPrediction")),
+        KeyBinding::new("escape", DismissPrediction, Some("ComposerPrediction")),
     ]);
 }
 
